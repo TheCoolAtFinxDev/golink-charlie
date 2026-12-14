@@ -4,6 +4,7 @@ import prisma from '../lib/prisma';
 import { authenticate, AuthRequest } from '../middleware/auth';
 import { payMerchant, checkTransaction } from '../services/ecocash';
 import { debit, isPositiveAmount, sendError } from '../lib/money';
+import { PLATFORM_USER_ID } from '../lib/settlement';
 
 const router = Router();
 
@@ -44,7 +45,7 @@ router.get('/search', authenticate, async (req: AuthRequest, res: Response): Pro
     const users = await prisma.user.findMany({
       where: {
         username: { contains: username },
-        NOT: { id: req.userId },
+        NOT: [{ id: req.userId }, { id: PLATFORM_USER_ID }],
       },
       select: { id: true, username: true },
       take: 10,
@@ -403,7 +404,12 @@ router.post('/withdraw', authenticate, async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // TODO(step 3): withdrawals are still simulated — no payout rail is called.
+    // No payout rail is wired yet (step 3 item 6). Simulated withdrawals take real money out of
+    // the balance and pay nothing, so they are off unless explicitly enabled for UAT.
+    if (process.env.WITHDRAWALS_MOCK !== 'true') {
+      res.status(501).json({ error: 'Withdrawals are not yet available' });
+      return;
+    }
     const updatedUser = await prisma.$transaction(async (tx) => {
       await debit(tx, req.userId as string, amount);
       const u = await tx.user.findUnique({

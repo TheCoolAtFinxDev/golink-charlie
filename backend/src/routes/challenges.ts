@@ -1,11 +1,38 @@
 import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
-import { apiFootball, mapStatus, mapOutcome } from './matches';
+import { apiFootball } from '../lib/apiFootball';
 import { DomainError, debit, sendError } from '../lib/money';
-import { settleMatch } from '../lib/settlement';
+import { reconcileClosedMatches, declineChallengeTx, hasKickedOff, creditPlatform, PLATFORM_USER_ID } from '../lib/settlement';
+import { applyFixtureUpdate } from '../lib/matchPoller';
 
 const router = Router();
+
+/**
+ * Refresh one API-sourced match from API-Football (1 call) through the same transition logic
+ * the poller uses, so a status change here also expires/settles/voids correctly.
+ * Non-fatal: on API failure the cached row is returned.
+ */
+async function refreshMatch(matchId: string) {
+  const match = await prisma.match.findUnique({ where: { id: matchId } });
+  if (!match?.apiFootballId) return match;
+  try {
+    const response = await apiFootball.get('/fixtures', { params: { id: match.apiFootballId } });
+    const fixtures: any[] = response.data.response;
+    if (fixtures?.length) await applyFixtureUpdate(match.id, fixtures[0]);
+  } catch (e) {
+    console.warn('[challenge] Live status check failed, using cached status:', (e as Error).message);
+  }
+  return prisma.match.findUnique({ where: { id: matchId } });
+}
+
+/** Why a match can't take new 1v1 action, or null if it can. Kickoff time is authoritative. */
+function closedReason(match: { status: string; startTime: Date }): string | null {
+  if (match.status === 'LIVE' || (match.status === 'SCHEDULED' && hasKickedOff(match.startTime))) return 'Match has already started';
+  if (match.status === 'FINISHED') return 'Match has already ended';
+  if (match.status !== 'SCHEDULED') return 'Match is not available for challenges';
+  return null;
+}
 
 /**
  * @openapi
@@ -62,43 +89,18 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
-    let match = await prisma.match.findUnique({ where: { id: matchId } });
+    const match = await refreshMatch(matchId);
     if (!match) {
       res.status(400).json({ error: 'Match not found' });
       return;
     }
-
-    // Live status check: 1 API call to verify this specific fixture hasn't changed
-    // Only for API-sourced matches (manual matches have no apiFootballId)
-    if (match.apiFootballId) {
-      try {
-        const response = await apiFootball.get('/fixtures', { params: { id: match.apiFootballId } });
-        const fixtures: any[] = response.data.response;
-        if (fixtures?.length) {
-          const liveStatus = mapStatus(fixtures[0].fixture.status.short);
-          const liveOutcome = mapOutcome(fixtures[0].teams);
-          if (liveStatus !== match.status) {
-            match = await prisma.match.update({
-              where: { id: matchId },
-              data: { status: liveStatus, outcome: liveOutcome ?? undefined },
-            });
-          }
-        }
-      } catch (e) {
-        // Non-fatal: if the API call fails, proceed with cached status
-        console.warn('[challenge create] Live status check failed, using cached status:', e);
-      }
-    }
-
-    if (!['SCHEDULED'].includes(match.status)) {
-      const reason = match.status === 'LIVE' ? 'Match has already started'
-        : match.status === 'FINISHED' ? 'Match has already ended'
-        : 'Match is not available for challenges';
-      res.status(400).json({ error: reason });
+    const closed = closedReason(match);
+    if (closed) {
+      res.status(400).json({ error: closed });
       return;
     }
 
-    if (receiverId === req.userId) {
+    if (receiverId === req.userId || receiverId === PLATFORM_USER_ID) {
       res.status(400).json({ error: 'You cannot challenge yourself' });
       return;
     }
@@ -157,36 +159,10 @@ router.post('/preview', authenticate, async (req: AuthRequest, res: Response): P
       return;
     }
 
-    let match = await prisma.match.findUnique({ where: { id: matchId } });
+    const match = await refreshMatch(matchId);
     if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
-
-    // Live status check — 1 API call for API-sourced matches
-    if (match.apiFootballId) {
-      try {
-        const response = await apiFootball.get('/fixtures', { params: { id: match.apiFootballId } });
-        const fixtures: any[] = response.data.response;
-        if (fixtures?.length) {
-          const liveStatus = mapStatus(fixtures[0].fixture.status.short);
-          const liveOutcome = mapOutcome(fixtures[0].teams);
-          if (liveStatus !== match.status) {
-            match = await prisma.match.update({
-              where: { id: matchId },
-              data: { status: liveStatus, outcome: liveOutcome ?? undefined },
-            });
-          }
-        }
-      } catch {
-        // Non-fatal: proceed with cached status
-      }
-    }
-
-    if (match.status !== 'SCHEDULED') {
-      const reason = match.status === 'LIVE' ? 'Match has already started'
-        : match.status === 'FINISHED' ? 'Match has already ended'
-        : 'Match is not available for challenges';
-      res.status(400).json({ error: reason });
-      return;
-    }
+    const closed = closedReason(match);
+    if (closed) { res.status(400).json({ error: closed }); return; }
 
     const receiver = await prisma.user.findUnique({
       where: { id: receiverId },
@@ -271,30 +247,27 @@ router.patch('/:id/respond', authenticate, async (req: AuthRequest, res: Respons
 
     // Reject acceptance if the match has already started or finished
     const match = await prisma.match.findUnique({ where: { id: challenge.matchId } });
-    if (action === 'ACCEPTED' && match && ['LIVE', 'FINISHED', 'CANCELLED'].includes(match.status)) {
+    if (action === 'ACCEPTED' && (!match || closedReason(match))) {
       res.status(400).json({ error: 'Cannot accept — the match has already started or ended' });
       return;
     }
 
     const updated = await prisma.$transaction(async (tx) => {
-      // Atomic PENDING → ACCEPTED/DECLINED. A second concurrent request (double tap, retry)
-      // finds count 0 and aborts, so the stake is locked or refunded exactly once.
-      const claimed = await tx.challenge.updateMany({
-        where: { id: id as string, status: 'PENDING', receiverId: req.userId as string },
-        data: { status: action },
-      });
-      if (claimed.count !== 1) throw new DomainError(409, 'Challenge is no longer pending');
-
-      if (challenge.wagerAmount > 0) {
-        if (action === 'ACCEPTED') {
+      if (action === 'DECLINED') {
+        // Refunds the sender and any public backers.
+        await declineChallengeTx(tx, id as string, req.userId as string);
+      } else {
+        // Atomic PENDING → ACCEPTED. A second concurrent request (double tap, retry)
+        // finds count 0 and aborts, so the stake is locked exactly once.
+        const claimed = await tx.challenge.updateMany({
+          where: { id: id as string, status: 'PENDING', receiverId: req.userId as string },
+          data: { status: 'ACCEPTED' },
+        });
+        if (claimed.count !== 1) throw new DomainError(409, 'Challenge is no longer pending');
+        if (challenge.wagerAmount > 0) {
           await debit(tx, req.userId as string, challenge.wagerAmount, 'Insufficient balance to accept challenge');
           await tx.transaction.create({
             data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -challenge.wagerAmount, challengeId: challenge.id, description: `Wager locked` },
-          });
-        } else {
-          await tx.user.update({ where: { id: challenge.senderId }, data: { winningsBalance: { increment: challenge.wagerAmount } } });
-          await tx.transaction.create({
-            data: { userId: challenge.senderId, type: 'REFUND', amount: challenge.wagerAmount, challengeId: challenge.id, description: `Refund: challenge declined` },
           });
         }
       }
@@ -325,20 +298,13 @@ router.patch('/:id/respond', authenticate, async (req: AuthRequest, res: Respons
  */
 router.post('/resolve', authenticate, requireAdmin, async (_req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // Re-run settlement for every finished match. settleMatch is idempotent, so this only
-    // picks up challenges that are still ACCEPTED (e.g. after a crash mid-poll).
-    const finishedMatches = await prisma.match.findMany({
-      where: { status: 'FINISHED', outcome: { not: null } },
-      select: { id: true, outcome: true },
-    });
+    // Recovery sweep: settles FINISHED matches and voids CANCELLED ones that still hold stakes
+    // (e.g. after a crash mid-settlement). Idempotent.
+    const before = await prisma.challenge.count({ where: { status: 'ACCEPTED' } });
+    const r = await reconcileClosedMatches();
+    const resolved = before - await prisma.challenge.count({ where: { status: 'ACCEPTED' } });
 
-    let resolved = 0;
-    for (const match of finishedMatches) {
-      const s = await settleMatch(match.id, match.outcome as string);
-      resolved += s.oneVsOne;
-    }
-
-    res.json({ message: `Resolved ${resolved} challenges` });
+    res.json({ message: `Resolved ${resolved} challenges`, matchesSettled: r.settled, matchesVoided: r.voided });
   } catch (err) {
     sendError(res, err);
   }
@@ -400,6 +366,7 @@ router.post('/:id/query-score', authenticate, async (req: AuthRequest, res: Resp
       await tx.transaction.create({
         data: { userId: req.userId as string, type: 'SCORE_QUERY', amount: -SCORE_QUERY_COST, challengeId: challenge.id, description: `Live score query: ${challenge.match.homeTeam} vs ${challenge.match.awayTeam}` },
       });
+      await creditPlatform(tx, SCORE_QUERY_COST, 'SCORE_QUERY', { challengeId: challenge.id }, 'Live score query revenue');
     });
 
     const f = fixtures[0];

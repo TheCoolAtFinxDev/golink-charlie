@@ -118,8 +118,9 @@ class _ActionsTabState extends State<_ActionsTab> {
       const SizedBox(height: 32),
       const Text('Platform Info', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
       const SizedBox(height: 12),
-      _infoTile(cs, Icons.percent, 'Platform Fee', '10% on winning payout'),
-      _infoTile(cs, Icons.replay, 'Draw Policy', 'Full refund to all participants'),
+      _infoTile(cs, Icons.percent, 'Platform Fee', '10% of the pot'),
+      _infoTile(cs, Icons.replay, 'Draw Policy', '1v1: sender wins only if their pick is right — a draw pays the receiver unless the sender picked Draw'),
+      _infoTile(cs, Icons.block, 'Cancelled Match', 'All stakes, pool entries and backers refunded'),
       _infoTile(cs, Icons.lock_outline, 'Wager Locking', 'Funds locked on challenge acceptance'),
       _infoTile(cs, Icons.verified, 'Settlement', 'Auto-resolved after match finish'),
     ]);

@@ -26,8 +26,8 @@ const AdminView: React.FC = () => {
   };
 
   const policies = [
-    { icon: <Percent size={18} />, title: 'Platform Fee', desc: '10% on winning payout' },
-    { icon: <Undo2 size={18} />, title: 'Draw Policy', desc: 'Full refund to both parties' },
+    { icon: <Percent size={18} />, title: 'Platform Fee', desc: '10% of the pot' },
+    { icon: <Undo2 size={18} />, title: 'Draw Policy', desc: 'Sender wins only if their pick is right; a draw pays the receiver unless the sender picked Draw' },
     { icon: <Lock size={18} />, title: 'Wager Locking', desc: 'Funds locked on challenge acceptance' },
     { icon: <BadgeCheck size={18} />, title: 'Settlement', desc: 'Auto-resolved after match finish' },
   ];
@@ -53,7 +53,7 @@ const AdminView: React.FC = () => {
         </div>
         <p style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: '1.4' }}>
           Execute the challenge resolution sweep. This parses finished matches, determines winners based on
-          api-football fixtures, awards payouts, processes refunds for draws, and takes the 10% platform fee.
+          api-football fixtures, awards payouts, refunds cancelled matches, and takes the 10% platform fee.
         </p>
       </div>
 

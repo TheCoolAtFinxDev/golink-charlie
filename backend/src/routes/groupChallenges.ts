@@ -2,10 +2,10 @@ import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
 import { DomainError, debit, isUniqueViolation, sendError } from '../lib/money';
+import { cancelGroupChallenge } from '../lib/settlement';
 
 const router = Router();
 
-const PLATFORM_FEE_RATE = 0.10;
 const LOCK_MINUTES_BEFORE_KICKOFF = 10;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -184,85 +184,32 @@ router.post('/:id/topup', authenticate, async (req: AuthRequest, res: Response):
 });
 
 // PATCH /api/group-challenges/:id — admin updates status
+//   OPEN → CLOSED, CLOSED → OPEN (only before the entry lock), OPEN/CLOSED → CANCELLED (refunds all entries)
 router.patch('/:id', authenticate, requireAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const id = req.params.id as string;
     const { status } = req.body as { status: string };
     if (!['OPEN', 'CLOSED', 'CANCELLED'].includes(status)) {
       res.status(400).json({ error: 'status must be OPEN, CLOSED or CANCELLED' }); return;
     }
-    const gc = await prisma.groupChallenge.update({
-      where: { id: req.params.id as string },
-      data: { status },
-      include: { match: true },
-    });
-    res.json(gc);
+    const gc = await prisma.groupChallenge.findUnique({ where: { id }, include: { match: true } });
+    if (!gc) { res.status(404).json({ error: 'Group challenge not found' }); return; }
+
+    if (status === 'CANCELLED') {
+      const done = await cancelGroupChallenge(id, `Refund: ${gc.title} cancelled`);
+      if (!done) { res.status(400).json({ error: `Group challenge is ${gc.status.toLowerCase()} — cannot cancel` }); return; }
+    } else {
+      if (status === 'OPEN' && isEntryLocked(gc.match.startTime)) {
+        res.status(400).json({ error: 'Cannot reopen — entries are locked for this match' }); return;
+      }
+      const from = status === 'OPEN' ? 'CLOSED' : 'OPEN';
+      const r = await prisma.groupChallenge.updateMany({ where: { id, status: from }, data: { status } });
+      if (r.count !== 1) { res.status(400).json({ error: `Cannot move from ${gc.status} to ${status}` }); return; }
+    }
+    res.json(await prisma.groupChallenge.findUnique({ where: { id }, include: { match: true } }));
   } catch (err) { console.error(err); res.status(500).json({ error: 'Internal server error' }); }
 });
 
-// ─── Resolution (called by match poller) ─────────────────────────────────────
-
-export async function resolveGroupChallenges(matchId: string, outcome: string): Promise<number> {
-  const gcs = await prisma.groupChallenge.findMany({
-    where: { matchId, status: { in: ['OPEN', 'CLOSED'] } },
-    include: { entries: true },
-  });
-
-  let resolved = 0;
-  for (const gc of gcs) {
-    if (!gc.entries.length) {
-      const r = await prisma.groupChallenge.updateMany({ where: { id: gc.id, status: { in: ['OPEN', 'CLOSED'] } }, data: { status: 'RESOLVED' } });
-      if (r.count === 1) resolved++;
-      continue;
-    }
-
-    const winners    = gc.entries.filter((e) => e.prediction === outcome);
-    const totalPot   = gc.entries.reduce((s, e) => s + e.amount, 0);
-    const fee        = +(totalPot * PLATFORM_FEE_RATE).toFixed(2);
-    const prizePool  = +(totalPot - fee).toFixed(2);
-    const winnerStake = winners.reduce((s, e) => s + e.amount, 0);
-
-    const settled = await prisma.$transaction(async (tx) => {
-      // Atomic claim — a concurrent or repeated call sees count 0 and pays nothing.
-      const claimed = await tx.groupChallenge.updateMany({
-        where: { id: gc.id, status: { in: ['OPEN', 'CLOSED'] } },
-        data: { status: 'RESOLVED' },
-      });
-      if (claimed.count !== 1) return false;
-
-      if (winners.length === 0) {
-        // No correct prediction — everyone refunded
-        for (const entry of gc.entries) {
-          await tx.user.update({ where: { id: entry.userId }, data: { winningsBalance: { increment: entry.amount } } });
-          await tx.groupChallengeEntry.update({ where: { id: entry.id }, data: { result: 'REFUNDED', payout: entry.amount } });
-          await tx.transaction.create({
-            data: { userId: entry.userId, type: 'REFUND', amount: entry.amount, groupChallengeId: gc.id, description: `Refund: ${gc.title}` },
-          });
-        }
-      } else {
-        // Platform fee transaction (from first winner for record-keeping)
-        await tx.transaction.create({
-          data: { userId: winners[0].userId, type: 'PLATFORM_FEE', amount: -fee, groupChallengeId: gc.id, description: `Platform fee (10%): ${gc.title}` },
-        });
-
-        for (const entry of gc.entries) {
-          if (entry.prediction === outcome) {
-            // Proportional payout: your share of winners' stake × prize pool
-            const payout = +((entry.amount / winnerStake) * prizePool).toFixed(2);
-            await tx.user.update({ where: { id: entry.userId }, data: { winningsBalance: { increment: payout } } });
-            await tx.groupChallengeEntry.update({ where: { id: entry.id }, data: { result: 'WON', payout } });
-            await tx.transaction.create({
-              data: { userId: entry.userId, type: 'WINNING', amount: payout, groupChallengeId: gc.id, description: `Won: ${gc.title}` },
-            });
-          } else {
-            await tx.groupChallengeEntry.update({ where: { id: entry.id }, data: { result: 'LOST', payout: 0 } });
-          }
-        }
-      }
-      return true;
-    });
-    if (settled) resolved++;
-  }
-  return resolved;
-}
+// Resolution lives in src/lib/settlement.ts (settleMatch / voidMatch).
 
 export default router;

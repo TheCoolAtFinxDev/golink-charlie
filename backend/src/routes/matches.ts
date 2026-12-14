@@ -1,15 +1,10 @@
 import { Router, Response } from 'express';
-import axios from 'axios';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
-import { settleMatch, expirePendingChallenges } from '../lib/settlement';
+import { settleMatch, voidMatch } from '../lib/settlement';
+import { apiFootball, readFixture } from '../lib/apiFootball';
 
 const router = Router();
-
-export const apiFootball = axios.create({
-  baseURL: process.env.API_FOOTBALL_BASE_URL,
-  headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY },
-});
 
 // POST /api/matches/seed — one-time tournament import
 // Body: { leagueId: number, season: number, uatShiftYears?: number }
@@ -36,8 +31,7 @@ router.post('/seed', authenticate, requireAdmin, async (req: AuthRequest, res: R
     let seeded = 0;
     for (const fixture of fixtures) {
       // Proxy has already shifted dates to current year and set correct status
-      const status = mapStatus(fixture.fixture.status.short);
-      const outcome = mapOutcome(fixture.teams);
+      const { status, outcome } = readFixture(fixture);
 
       await prisma.match.upsert({
         where: { apiFootballId: fixture.fixture.id },
@@ -151,8 +145,9 @@ router.delete('/:id', authenticate, requireAdmin, async (req: AuthRequest, res: 
     const match = await prisma.match.findUnique({ where: { id: id as string } });
     if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
     if (match.status === 'FINISHED') { res.status(400).json({ error: 'Cannot delete a finished match' }); return; }
-    const linked = await prisma.challenge.count({ where: { matchId: id as string } });
-    if (linked > 0) { res.status(400).json({ error: 'Cannot delete a match with active challenges' }); return; }
+    const linked = await prisma.challenge.count({ where: { matchId: id as string } })
+      + await prisma.groupChallenge.count({ where: { matchId: id as string } });
+    if (linked > 0) { res.status(400).json({ error: 'Cannot delete a match with challenges attached — cancel it instead' }); return; }
     await prisma.match.delete({ where: { id: id as string } });
     res.json({ message: 'Match deleted' });
   } catch (err) {
@@ -173,10 +168,10 @@ router.get('/:id', authenticate, async (req: AuthRequest, res: Response): Promis
   }
 });
 
-// PATCH /api/matches/:id/result — manually set match outcome and resolve all accepted challenges
+// PATCH /api/matches/:id/result — manually set match outcome and settle everything on it
 router.patch('/:id/result', authenticate, requireAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { id } = req.params;
+    const id = req.params.id as string;
     const { outcome } = req.body as { outcome: string };
 
     if (!['HOME_WIN', 'AWAY_WIN', 'DRAW'].includes(outcome)) {
@@ -184,17 +179,22 @@ router.patch('/:id/result', authenticate, requireAdmin, async (req: AuthRequest,
       return;
     }
 
-    const match = await prisma.match.findUnique({ where: { id: id as string } });
+    const match = await prisma.match.findUnique({ where: { id } });
     if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
-    if (match.status === 'FINISHED') { res.status(400).json({ error: 'Match result already set' }); return; }
 
-    const updatedMatch = await prisma.match.update({
-      where: { id: id as string },
+    // Atomic claim: only SCHEDULED/LIVE matches can receive a result, and only once.
+    const claimed = await prisma.match.updateMany({
+      where: { id, status: { in: ['SCHEDULED', 'LIVE'] } },
       data: { status: 'FINISHED', outcome },
     });
+    if (claimed.count !== 1) {
+      res.status(400).json({ error: `Match is ${match.status.toLowerCase()} — result cannot be set` });
+      return;
+    }
 
-    await expirePendingChallenges(id as string, 'Expired: result entered before acceptance');
-    const settled = await settleMatch(id as string, outcome);
+    // If this crashes part-way, the poller's recovery sweep finishes the settlement.
+    const settled = await settleMatch(id, outcome);
+    const updatedMatch = await prisma.match.findUnique({ where: { id } });
     res.json({ match: updatedMatch, resolved: settled.oneVsOne, settled });
   } catch (err) {
     console.error(err);
@@ -202,66 +202,28 @@ router.patch('/:id/result', authenticate, requireAdmin, async (req: AuthRequest,
   }
 });
 
-// Shared helper: resolve all ACCEPTED challenges for a finished match
-export async function resolveMatchChallenges(matchId: string, outcome: string): Promise<number> {
-  const match = await prisma.match.findUnique({ where: { id: matchId } });
-  if (!match) return 0;
+// PATCH /api/matches/:id/cancel — admin voids a match: refunds every stake, entry and backer
+router.patch('/:id/cancel', authenticate, requireAdmin, async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const match = await prisma.match.findUnique({ where: { id } });
+    if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
 
-  const challenges = await prisma.challenge.findMany({
-    where: { matchId, status: 'ACCEPTED' },
-  });
-
-  let resolved = 0;
-  for (const challenge of challenges) {
-    const senderWon = challenge.prediction === outcome;
-    const isDraw = outcome === 'DRAW';
-    const result: 'SENDER_WON' | 'RECEIVER_WON' | 'DRAW' = isDraw
-      ? 'DRAW'
-      : senderWon ? 'SENDER_WON' : 'RECEIVER_WON';
-
-    const settled = await prisma.$transaction(async (tx) => {
-      // Atomic claim: only one caller can move ACCEPTED → RESOLVED, so settlement is idempotent.
-      const claimed = await tx.challenge.updateMany({
-        where: { id: challenge.id, status: 'ACCEPTED' },
-        data: { status: 'RESOLVED', result },
-      });
-      if (claimed.count !== 1) return false;
-      const wager = challenge.wagerAmount;
-      if (wager > 0) {
-        if (isDraw) {
-          for (const uid of [challenge.senderId, challenge.receiverId]) {
-            await tx.user.update({ where: { id: uid }, data: { winningsBalance: { increment: wager } } });
-            await tx.transaction.create({ data: { userId: uid, type: 'REFUND', amount: wager, challengeId: challenge.id, description: `Draw refund: ${match.homeTeam} vs ${match.awayTeam}` } });
-          }
-        } else {
-          const winnerId = senderWon ? challenge.senderId : challenge.receiverId;
-          const totalPot = wager * 2;
-          const fee = +(totalPot * 0.10).toFixed(2);
-          const payout = +(totalPot - fee).toFixed(2);
-          await tx.user.update({ where: { id: winnerId }, data: { winningsBalance: { increment: payout } } });
-          await tx.transaction.create({ data: { userId: winnerId, type: 'WINNING', amount: payout, challengeId: challenge.id, description: `Won: ${match.homeTeam} vs ${match.awayTeam}` } });
-          await tx.transaction.create({ data: { userId: winnerId, type: 'PLATFORM_FEE', amount: -fee, challengeId: challenge.id, description: 'Platform fee (10%)' } });
-        }
-      }
-      return true;
+    const claimed = await prisma.match.updateMany({
+      where: { id, status: { in: ['SCHEDULED', 'LIVE'] } },
+      data: { status: 'CANCELLED', outcome: null },
     });
-    if (settled) resolved++;
+    if (claimed.count !== 1 && match.status !== 'CANCELLED') {
+      res.status(400).json({ error: `Match is ${match.status.toLowerCase()} — cannot cancel` });
+      return;
+    }
+
+    const voided = await voidMatch(id, 'Refund: match cancelled');
+    res.json({ match: await prisma.match.findUnique({ where: { id } }), voided });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Internal server error' });
   }
-  return resolved;
-}
-
-export function mapStatus(short: string): 'SCHEDULED' | 'LIVE' | 'FINISHED' | 'CANCELLED' {
-  if (['1H', '2H', 'HT', 'ET', 'BT', 'P', 'LIVE'].includes(short)) return 'LIVE';
-  if (['FT', 'AET', 'PEN'].includes(short)) return 'FINISHED';
-  if (['CANC', 'ABD', 'AWD', 'WO'].includes(short)) return 'CANCELLED';
-  return 'SCHEDULED';
-}
-
-export function mapOutcome(teams: { home: { winner: boolean | null }; away: { winner: boolean | null } }): 'HOME_WIN' | 'AWAY_WIN' | 'DRAW' | null {
-  if (teams.home.winner === true) return 'HOME_WIN';
-  if (teams.away.winner === true) return 'AWAY_WIN';
-  if (teams.home.winner === false && teams.away.winner === false) return 'DRAW';
-  return null;
-}
+});
 
 export default router;
