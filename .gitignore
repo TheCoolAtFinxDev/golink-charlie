@@ -1,0 +1,18 @@
+node_modules/
+dist/
+build/
+.venv/
+venv/
+__pycache__/
+.next/
+target/
+*.pyc
+.gradle/
+
+# Local data / secrets — dev.db holds real user records
+*.db
+*.db-journal
+.env
+backend/uploads/
+*.log
+golink-suite-v0.1-main.zip

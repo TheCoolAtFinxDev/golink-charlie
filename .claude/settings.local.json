@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^127\\\\.' -and $_.IPAddress -notmatch '^169\\\\.' } | Select-Object IPAddress, InterfaceAlias)",
+      "PowerShell(netstat -ano)",
+      "Bash(node -e ' *)",
+      "PowerShell(Get-Process | Where-Object { $_.Name -match \"java|gradle|dart|flutter\" } | Select-Object Id, Name, CPU | Format-Table)",
+      "PowerShell(Stop-Process -Id 11112, 37128, 42072 -Force)",
+      "PowerShell(Get-Process | Where-Object { $_.Name -match \"node\" } | Select-Object Id, Name; netstat -ano | findstr :8819)",
+      "PowerShell(Stop-Process -Id 21744 -Force)",
+      "PowerShell(Get-Process java -ErrorAction SilentlyContinue)",
+      "PowerShell(Stop-Process -Force)",
+      "PowerShell(Get-Process java, dart, adb -ErrorAction SilentlyContinue)",
+      "PowerShell(adb start-server 2>&1)",
+      "PowerShell(adb devices)",
+      "Bash(curl -s -X POST http://localhost:8819/api/matches/sync -H \"Authorization: Bearer test\")",
+      "PowerShell(Get-NetTCPConnection -LocalPort 8819 -State Listen -ErrorAction SilentlyContinue)",
+      "Bash(powershell -Command \"Get-Content 'C:\\\\Users\\\\RAMAKH~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--development-golink-suite-v0-1\\\\26d8b753-bdec-4c12-97d2-1d10effff54c\\\\tasks\\\\bv1xy0i9y.output' -Wait | Select-String -Pattern 'Built|Installing|Syncing|error|Error|FAILED'\")",
+      "PowerShell(Get-Process dart -ErrorAction SilentlyContinue)",
+      "Bash(powershell -Command \"Get-Content 'C:\\\\Users\\\\RAMAKH~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--development-golink-suite-v0-1\\\\26d8b753-bdec-4c12-97d2-1d10effff54c\\\\tasks\\\\bjexfi9fd.output' -Wait | Select-String -Pattern 'Built|Installing|Syncing|error:|Error|FAILED|Exception'\")",
+      "PowerShell(Get-Process java, dart, flutter, adb -ErrorAction SilentlyContinue)",
+      "PowerShell(Stop-Process -Force -ErrorAction SilentlyContinue)",
+      "Bash(powershell -Command \"Get-Content 'C:\\\\Users\\\\RAMAKH~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--development-golink-suite-v0-1\\\\26d8b753-bdec-4c12-97d2-1d10effff54c\\\\tasks\\\\bv0uw8wgs.output' -Wait | Select-String -Pattern 'Built|Installing|Syncing|FAILED|error:|Exception'\")",
+      "PowerShell(Invoke-WebRequest -Uri \"http://localhost:8819/health\" -UseBasicParsing 2>&1)"
+    ]
+  }
+}

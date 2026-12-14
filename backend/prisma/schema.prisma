@@ -1,0 +1,198 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model User {
+  id               String       @id @default(uuid())
+  email            String       @unique
+  username         String       @unique
+  passwordHash     String
+  winningsBalance  Float        @default(0)
+  bio              String?
+  favoriteTeams    String?
+  isAdmin          Boolean      @default(false)
+  isVerified       Boolean      @default(false)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  sentFriendships      Friendship[]          @relation("FriendshipRequester")
+  receivedFriendships  Friendship[]          @relation("FriendshipAddressee")
+  sentChallenges       Challenge[]           @relation("ChallengeSender")
+  receivedChallenges   Challenge[]           @relation("ChallengeReceiver")
+  transactions         Transaction[]
+  comments             ChallengeComment[]
+  likes                ChallengeLike[]
+  groupEntries         GroupChallengeEntry[]
+  verificationRequest  VerificationRequest?
+  challengeFollows     ChallengeFollow[]
+  backedFollows        ChallengeFollow[]     @relation("BackedUser")
+}
+
+model VerificationRequest {
+  id             String    @id @default(uuid())
+  userId         String    @unique
+  fullName       String
+  dateOfBirth    String
+  nationalIdNumber String
+  idFrontPath    String?
+  idBackPath     String?
+  status         String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  reviewNotes    String?
+  reviewedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user           User      @relation(fields: [userId], references: [id])
+}
+
+model Friendship {
+  id          String   @id @default(uuid())
+  requesterId String
+  addresseeId String
+  status      String   @default("PENDING")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  requester   User     @relation("FriendshipRequester", fields: [requesterId], references: [id])
+  addressee   User     @relation("FriendshipAddressee", fields: [addresseeId], references: [id])
+
+  @@unique([requesterId, addresseeId])
+}
+
+model Match {
+  id            String      @id @default(uuid())
+  apiFootballId Int?        @unique
+  tournament    String?
+  homeTeam      String
+  awayTeam      String
+  startTime     DateTime
+  status        String      @default("SCHEDULED")
+  outcome       String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  challenges       Challenge[]
+  groupChallenges  GroupChallenge[]
+}
+
+model Challenge {
+  id             String    @id @default(uuid())
+  senderId       String
+  receiverId     String
+  matchId        String
+  prediction     String
+  wagerAmount    Float     @default(0)
+  status         String    @default("PENDING")
+  result         String?
+  // Public / viral fields
+  isPublic       Boolean   @default(false)
+  minFollowerBet Float     @default(5)
+  isTrending     Boolean   @default(false)
+  followerPot    Float     @default(0)  // cached total follower stake
+  followerCount  Int       @default(0)  // cached backer count
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  sender       User      @relation("ChallengeSender",  fields: [senderId],   references: [id])
+  receiver     User      @relation("ChallengeReceiver", fields: [receiverId], references: [id])
+  match        Match     @relation(fields: [matchId], references: [id])
+  transactions Transaction[]
+  comments     ChallengeComment[]
+  likes        ChallengeLike[]
+  follows      ChallengeFollow[]
+}
+
+model ChallengeFollow {
+  id            String   @id @default(uuid())
+  challengeId   String
+  userId        String
+  supportedId   String   // sender or receiver being backed
+  prediction    String   // inherited from supported user's prediction
+  amount        Float
+  result        String?  // WON, LOST, REFUNDED
+  payout        Float?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  challenge   Challenge @relation(fields: [challengeId], references: [id])
+  user        User      @relation(fields: [userId], references: [id])
+  supported   User      @relation("BackedUser", fields: [supportedId], references: [id])
+
+  @@unique([challengeId, userId])
+}
+
+model GroupChallenge {
+  id           String   @id @default(uuid())
+  matchId      String
+  title        String
+  description  String?
+  minEntryFee  Float
+  status       String   @default("OPEN")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  match        Match                 @relation(fields: [matchId], references: [id])
+  entries      GroupChallengeEntry[]
+  transactions Transaction[]
+}
+
+model GroupChallengeEntry {
+  id               String   @id @default(uuid())
+  groupChallengeId String
+  userId           String
+  prediction       String
+  amount           Float
+  result           String?
+  payout           Float?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  groupChallenge GroupChallenge @relation(fields: [groupChallengeId], references: [id])
+  user           User           @relation(fields: [userId], references: [id])
+
+  @@unique([groupChallengeId, userId])
+}
+
+model Transaction {
+  id               String   @id @default(uuid())
+  userId           String
+  type             String
+  amount           Float
+  status           String   @default("COMPLETED")
+  description      String?
+  challengeId      String?
+  groupChallengeId String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user           User            @relation(fields: [userId], references: [id])
+  challenge      Challenge?      @relation(fields: [challengeId], references: [id])
+  groupChallenge GroupChallenge? @relation(fields: [groupChallengeId], references: [id])
+}
+
+model ChallengeComment {
+  id          String   @id @default(uuid())
+  challengeId String
+  userId      String
+  content     String
+  createdAt   DateTime @default(now())
+
+  challenge   Challenge @relation(fields: [challengeId], references: [id])
+  user        User      @relation(fields: [userId], references: [id])
+}
+
+model ChallengeLike {
+  id          String   @id @default(uuid())
+  challengeId String
+  userId      String
+  createdAt   DateTime @default(now())
+
+  challenge   Challenge @relation(fields: [challengeId], references: [id])
+  user        User      @relation(fields: [userId], references: [id])
+
+  @@unique([challengeId, userId])
+}
