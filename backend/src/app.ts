@@ -4,6 +4,8 @@ import { join } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
 
 import authRoutes from './routes/auth';
 import userRoutes from './routes/users';
@@ -39,8 +41,38 @@ const swaggerSpec = swaggerJsdoc({
 });
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
-app.use(cors());
-app.use(express.json({ limit: '10mb' })); // allow base64 ID images
+app.set('trust proxy', 1); // behind one reverse proxy / tunnel — rate limits key on the real client IP
+app.use(helmet({ contentSecurityPolicy: false })); // CSP off: Swagger UI serves inline assets
+
+// CORS: CORS_ORIGINS="https://a.example,https://b.example" restricts browser origins.
+// Unset → allow all in development, deny cross-origin browsers in production.
+// (Native mobile apps send no Origin header and are unaffected.)
+app.use(cors({
+  origin: (origin, cb) => {
+    if (!origin) return cb(null, true);
+    const allowed = (process.env.CORS_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
+    if (allowed.length) return cb(null, allowed.includes(origin));
+    return cb(null, process.env.NODE_ENV !== 'production');
+  },
+}));
+
+// Keep the raw body so payment webhooks can verify their HMAC signature.
+app.use(express.json({
+  limit: '10mb', // allow base64 ID images
+  verify: (req, _res, buf) => { (req as any).rawBody = buf; },
+}));
+
+// Brute-force protection on credential endpoints. Disabled under test.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: () => Number(process.env.AUTH_RATE_LIMIT ?? 20),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test' && process.env.AUTH_RATE_LIMIT === undefined,
+  message: { error: 'Too many attempts — try again in a few minutes' },
+});
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
 
 // ID images are NOT served statically. Admins fetch them via
 // GET /api/verification/admin/:id/image/:side (authenticated + admin-only).

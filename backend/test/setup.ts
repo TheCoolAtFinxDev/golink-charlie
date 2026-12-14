@@ -12,6 +12,7 @@ db.exec(readFileSync(SCHEMA_SQL, 'utf8'));
 db.close();
 
 process.env.DATABASE_URL = `file:${file}`;
+process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-secret-'.padEnd(48, 'x');
 process.env.PAYMENTS_MOCK = 'true';
 process.env.ECOCASH_MOCK = 'true';

@@ -16,3 +16,4 @@ target/
 backend/uploads/
 *.log
 golink-suite-v0.1-main.zip
+backend/backups/
