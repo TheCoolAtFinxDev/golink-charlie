@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
+import 'package:golink_app/utils/markets.dart';
 import 'package:golink_app/utils/app_dialog.dart';
 import 'package:intl/intl.dart';
 
@@ -159,6 +160,7 @@ class _GroupChallengesAdminTabState extends State<_GroupChallengesAdminTab> {
 
   // Create form state
   String? _selectedMatchId;
+  String _market = 'MATCH_RESULT';
   final _titleCtrl = TextEditingController();
   final _descCtrl  = TextEditingController();
   final _feeCtrl   = TextEditingController();
@@ -202,10 +204,10 @@ class _GroupChallengesAdminTabState extends State<_GroupChallengesAdminTab> {
 
     setState(() => _creating = true);
     try {
-      await ApiService.createGroupChallenge(_selectedMatchId!, title, fee, description: _descCtrl.text.trim().isEmpty ? null : _descCtrl.text.trim());
+      await ApiService.createGroupChallenge(_selectedMatchId!, title, fee, description: _descCtrl.text.trim().isEmpty ? null : _descCtrl.text.trim(), market: _market);
       // fee is minEntryFee
       _titleCtrl.clear(); _descCtrl.clear(); _feeCtrl.clear();
-      setState(() { _selectedMatchId = null; });
+      setState(() { _selectedMatchId = null; _market = 'MATCH_RESULT'; });
       await _load();
       if (mounted) AppDialog.success(context, title: 'Created!', message: 'Group challenge is now open.');
     } catch (e) {
@@ -265,6 +267,18 @@ class _GroupChallengesAdminTabState extends State<_GroupChallengesAdminTab> {
               );
             }).toList(),
             onChanged: (v) => setState(() => _selectedMatchId = v),
+          ),
+          const SizedBox(height: 12),
+
+          DropdownButtonFormField<String>(
+            value: _market,
+            decoration: InputDecoration(
+              labelText: 'Market',
+              helperText: _market == 'MATCH_RESULT' ? '3-way: home / draw / away' : '2-way, settled on the 90-minute score',
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            items: kMarketNames.entries.map((e) => DropdownMenuItem(value: e.key, child: Text(e.value))).toList(),
+            onChanged: (v) => setState(() => _market = v ?? 'MATCH_RESULT'),
           ),
           const SizedBox(height: 12),
 

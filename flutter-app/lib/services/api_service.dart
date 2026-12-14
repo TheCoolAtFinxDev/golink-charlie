@@ -1,6 +1,19 @@
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+
+/// API error that keeps the HTTP status and the server's machine-readable `code`
+/// (e.g. DOB_REQUIRED). toString() matches the old Exception text so existing
+/// `e.toString().replaceFirst('Exception: ', '')` call sites keep working.
+class ApiException implements Exception {
+  final String message;
+  final int statusCode;
+  final String? code;
+  ApiException(this.message, this.statusCode, [this.code]);
+  @override
+  String toString() => 'Exception: $message';
+}
 
 class ApiService {
   // Override at build time: --dart-define=API_BASE_URL=http://<host-ip>:8819/api
@@ -70,9 +83,10 @@ class ApiService {
       final decoded = jsonDecode(res.body);
       if (res.statusCode >= 200 && res.statusCode < 300) return decoded;
       final error = decoded is Map ? decoded['error'] : null;
-      throw Exception(error ?? 'Request failed (${res.statusCode})');
+      final code = decoded is Map ? decoded['code'] as String? : null;
+      throw ApiException(error?.toString() ?? 'Request failed (${res.statusCode})', res.statusCode, code);
     } on FormatException {
-      throw Exception('Invalid server response (${res.statusCode})');
+      throw ApiException('Invalid server response (${res.statusCode})', res.statusCode);
     }
   }
 
@@ -84,15 +98,23 @@ class ApiService {
         return decoded;
       }
       final error = decoded is Map ? decoded['error'] : null;
-      throw Exception(error ?? 'Request failed (${res.statusCode})');
+      final code = decoded is Map ? decoded['code'] as String? : null;
+      throw ApiException(error?.toString() ?? 'Request failed (${res.statusCode})', res.statusCode, code);
     } on FormatException {
-      throw Exception('Invalid server response (${res.statusCode})');
+      throw ApiException('Invalid server response (${res.statusCode})', res.statusCode);
     }
   }
 
+  /// Random client key: retrying a payment with the same key never creates a second payment.
+  static String newRequestId() {
+    final r = Random.secure();
+    return List.generate(24, (_) => 'abcdefghijklmnopqrstuvwxyz0123456789'[r.nextInt(36)]).join();
+  }
+
   // Auth
-  static Future<Map<String, dynamic>> register(String email, String username, String password) =>
-      post('/auth/register', {'email': email, 'username': username, 'password': password});
+  /// dateOfBirth: YYYY-MM-DD (must be 18+).
+  static Future<Map<String, dynamic>> register(String email, String username, String password, String dateOfBirth) =>
+      post('/auth/register', {'email': email, 'username': username, 'password': password, 'dateOfBirth': dateOfBirth});
 
   static Future<Map<String, dynamic>> login(String email, String password) =>
       post('/auth/login', {'email': email, 'password': password});
@@ -104,11 +126,15 @@ class ApiService {
   static Future<List<dynamic>> searchUsers(String username) async => (await get('/users/search?username=$username')) as List<dynamic>;
   static Future<Map<String, dynamic>> sendFriendRequest(String addresseeId) => post('/users/friends/request', {'addresseeId': addresseeId});
   static Future<Map<String, dynamic>> respondFriendRequest(String id, String action) => patch('/users/friends/$id/respond', {'action': action});
-  static Future<Map<String, dynamic>> deposit(double amount, {String? msisdn, String provider = 'ECOCASH'}) =>
-      post('/users/deposit', {'amount': amount, 'msisdn': msisdn, 'provider': provider});
-  static Future<Map<String, dynamic>> confirmDeposit(String requestId) async =>
-      (await get('/users/deposit/confirm/$requestId')) as Map<String, dynamic>;
-  static Future<Map<String, dynamic>> withdraw(double amount) => post('/users/withdraw', {'amount': amount});
+  // Payments (Golink Transact). Mobile money is asynchronous: the response status is usually
+  // PROCESSING — poll getPayment(id) until SUCCEEDED / FAILED / CANCELLED.
+  static Future<Map<String, dynamic>> deposit(double amount, {required String phone, required String rail, String? requestId}) =>
+      post('/users/deposit', {'amount': amount, 'phone': phone, 'rail': rail, if (requestId != null) 'requestId': requestId});
+  static Future<Map<String, dynamic>> withdraw(double amount, {required String phone, required String rail, String? requestId}) =>
+      post('/users/withdraw', {'amount': amount, 'phone': phone, 'rail': rail, if (requestId != null) 'requestId': requestId});
+  static Future<Map<String, dynamic>> getPayment(String id) async => (await get('/payments/$id')) as Map<String, dynamic>;
+  static Future<List<dynamic>> getPayments() async => (await get('/payments')) as List<dynamic>;
+  static Future<Map<String, dynamic>> setDateOfBirth(String dateOfBirth) => patch('/users/profile', {'dateOfBirth': dateOfBirth});
   static Future<List<dynamic>> getTransactions() async => (await get('/users/transactions')) as List<dynamic>;
 
   // Matches
@@ -131,16 +157,19 @@ class ApiService {
       post('/matches', {'homeTeam': homeTeam, 'awayTeam': awayTeam, 'startTime': startTime});
   static Future<Map<String, dynamic>> deleteMatch(String matchId) =>
       delete('/matches/$matchId');
-  static Future<Map<String, dynamic>> setMatchResult(String matchId, String outcome) =>
-      patch('/matches/$matchId/result', {'outcome': outcome});
+  /// Goals are the 90-minute score. Pass [outcome] only when extra time / penalties decided the winner.
+  static Future<Map<String, dynamic>> setMatchResult(String matchId, {required int homeGoals, required int awayGoals, String? outcome}) =>
+      patch('/matches/$matchId/result', {'homeGoals': homeGoals, 'awayGoals': awayGoals, if (outcome != null) 'outcome': outcome});
+  static Future<Map<String, dynamic>> cancelMatch(String matchId) => patch('/matches/$matchId/cancel', {});
 
   // Challenges
   static Future<List<dynamic>> getChallenges() async => (await get('/challenges')) as List<dynamic>;
   static Future<Map<String, dynamic>> getChallenge(String id) async => (await get('/challenges/$id')) as Map<String, dynamic>;
-  static Future<Map<String, dynamic>> previewChallenge(String receiverId, String matchId, String prediction, double wagerAmount) =>
-      post('/challenges/preview', {'receiverId': receiverId, 'matchId': matchId, 'prediction': prediction, 'wagerAmount': wagerAmount});
-  static Future<Map<String, dynamic>> createChallenge(String receiverId, String matchId, String prediction, double wagerAmount) =>
-      post('/challenges', {'receiverId': receiverId, 'matchId': matchId, 'prediction': prediction, 'wagerAmount': wagerAmount});
+  /// market: MATCH_RESULT (HOME_WIN/AWAY_WIN/DRAW) | BOTH_TEAMS_SCORE (YES/NO) | OVER_UNDER_2_5 (OVER/UNDER)
+  static Future<Map<String, dynamic>> previewChallenge(String receiverId, String matchId, String prediction, double wagerAmount, {String market = 'MATCH_RESULT'}) =>
+      post('/challenges/preview', {'receiverId': receiverId, 'matchId': matchId, 'market': market, 'prediction': prediction, 'wagerAmount': wagerAmount});
+  static Future<Map<String, dynamic>> createChallenge(String receiverId, String matchId, String prediction, double wagerAmount, {String market = 'MATCH_RESULT'}) =>
+      post('/challenges', {'receiverId': receiverId, 'matchId': matchId, 'market': market, 'prediction': prediction, 'wagerAmount': wagerAmount});
   static Future<Map<String, dynamic>> respondChallenge(String id, String action) => patch('/challenges/$id/respond', {'action': action});
   static Future<Map<String, dynamic>> queryLiveScore(String challengeId) => post('/challenges/$challengeId/query-score', {});
   static Future<Map<String, dynamic>> addComment(String challengeId, String content) => post('/challenges/$challengeId/comments', {'content': content});
@@ -195,8 +224,8 @@ class ApiService {
   static Future<Map<String, dynamic>> topUpGroupChallenge(String id, double topUpAmount) =>
       post('/group-challenges/$id/topup', {'topUpAmount': topUpAmount});
 
-  static Future<Map<String, dynamic>> createGroupChallenge(String matchId, String title, double minEntryFee, {String? description}) =>
-      post('/group-challenges', {'matchId': matchId, 'title': title, 'minEntryFee': minEntryFee, if (description != null) 'description': description});
+  static Future<Map<String, dynamic>> createGroupChallenge(String matchId, String title, double minEntryFee, {String? description, String market = 'MATCH_RESULT'}) =>
+      post('/group-challenges', {'matchId': matchId, 'title': title, 'minEntryFee': minEntryFee, 'market': market, if (description != null) 'description': description});
 
   static Future<Map<String, dynamic>> updateGroupChallengeStatus(String id, String status) =>
       patch('/group-challenges/$id', {'status': status});

@@ -5,8 +5,8 @@ import 'package:golink_app/services/api_service.dart';
 import 'package:golink_app/utils/app_dialog.dart';
 
 class VerificationScreen extends StatefulWidget {
-  final Map<String, dynamic> scoreData;
-  const VerificationScreen({super.key, required this.scoreData});
+  final Map<String, dynamic>? scoreData;
+  const VerificationScreen({super.key, this.scoreData});
 
   @override
   State<VerificationScreen> createState() => _VerificationScreenState();
@@ -69,8 +69,6 @@ class _VerificationScreenState extends State<VerificationScreen> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final score     = (widget.scoreData['score'] as num).toDouble();
-    final threshold = (widget.scoreData['threshold'] as num).toDouble();
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -89,8 +87,8 @@ class _VerificationScreenState extends State<VerificationScreen> {
             const Icon(Icons.verified, color: Colors.blue, size: 28),
             const SizedBox(width: 14),
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const Text('Verification Unlocked', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Colors.blue)),
-              Text('Your activity score of ${score.toStringAsFixed(0)} pts has unlocked verification.', style: const TextStyle(color: Colors.black54, fontSize: 12)),
+              const Text('Verify your identity', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Colors.blue)),
+              const Text('An approved ID is required to withdraw winnings. The date of birth must match your account.', style: TextStyle(color: Colors.black54, fontSize: 12)),
             ])),
           ]),
         ),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
+import 'package:golink_app/utils/markets.dart';
 import 'package:golink_app/utils/app_dialog.dart';
 
 enum _DateFilter { all, today, thisWeek, thisMonth }
@@ -34,6 +35,7 @@ class _ChallengeWizardScreenState extends State<ChallengeWizardScreen> {
   bool _friendsLoading = true;
   String? _selectedReceiverId;
   String? _selectedReceiverName;
+  String _market = 'MATCH_RESULT';
   String _prediction = 'HOME_WIN';
   final _wagerCtrl = TextEditingController(text: '0');
 
@@ -185,7 +187,7 @@ class _ChallengeWizardScreenState extends State<ChallengeWizardScreen> {
     setState(() => _confirming = true);
     try {
       final preview = await ApiService.previewChallenge(
-        _selectedReceiverId!, _selectedMatch!['id'] as String, _prediction, wager,
+        _selectedReceiverId!, _selectedMatch!['id'] as String, _prediction, wager, market: _market,
       );
       if (mounted) setState(() { _preview = preview; _confirming = false; _step = 2; });
     } catch (e) {
@@ -203,7 +205,7 @@ class _ChallengeWizardScreenState extends State<ChallengeWizardScreen> {
     try {
       final wager = double.tryParse(_wagerCtrl.text.trim()) ?? 0;
       await ApiService.createChallenge(
-        _selectedReceiverId!, _selectedMatch!['id'] as String, _prediction, wager,
+        _selectedReceiverId!, _selectedMatch!['id'] as String, _prediction, wager, market: _market,
       );
       if (mounted) {
         Navigator.pop(context, true); // return true = refresh challenges list
@@ -497,16 +499,32 @@ class _ChallengeWizardScreenState extends State<ChallengeWizardScreen> {
                   ),
         const SizedBox(height: 24),
 
+        // Market
+        const Text('Market', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+        const SizedBox(height: 12),
+        Wrap(spacing: 8, runSpacing: 8, children: kMarketNames.entries.map((e) => ChoiceChip(
+          label: Text(e.value, style: const TextStyle(fontSize: 12)),
+          selected: _market == e.key,
+          selectedColor: cs.primary.withOpacity(0.2),
+          onSelected: (_) => setState(() { _market = e.key; _prediction = marketOptions(e.key).first; }),
+        )).toList()),
+        const SizedBox(height: 24),
+
         // Prediction
         const Text('Your Prediction', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
         const SizedBox(height: 12),
         Row(children: [
-          _predBtn(cs, 'HOME_WIN', '🏠 ${match['homeTeam']}'),
-          const SizedBox(width: 8),
-          _predBtn(cs, 'DRAW', '🤝 Draw'),
-          const SizedBox(width: 8),
-          _predBtn(cs, 'AWAY_WIN', '✈ ${match['awayTeam']}'),
+          for (final (i, o) in marketOptions(_market).indexed) ...[
+            if (i > 0) const SizedBox(width: 8),
+            _predBtn(cs, o, '${predictionEmoji(o)} ${o == 'HOME_WIN' ? match['homeTeam'] : o == 'AWAY_WIN' ? match['awayTeam'] : predictionLabel(o)}'),
+          ],
         ]),
+        const SizedBox(height: 8),
+        Text(
+          'You win only if your pick is right — otherwise ${_selectedReceiverName ?? 'your pal'} wins.'
+          '${_market == 'MATCH_RESULT' ? '' : ' Settled on the 90-minute score.'}',
+          style: const TextStyle(fontSize: 11, color: Colors.black45),
+        ),
         const SizedBox(height: 24),
 
         // Wager
@@ -609,7 +627,9 @@ class _ChallengeWizardScreenState extends State<ChallengeWizardScreen> {
         _slipCard(cs, Column(children: [
           _slipRow('Challenging', _selectedReceiverName ?? '?'),
           const Divider(color: Colors.black12, height: 20),
-          _slipRow('Your Prediction', _prediction.replaceAll('_', ' ')),
+          _slipRow('Market', marketName(_market)),
+          const Divider(color: Colors.black12, height: 20),
+          _slipRow('Your Prediction', predictionLabel(_prediction, home: match['homeTeam'] as String?, away: match['awayTeam'] as String?)),
           const Divider(color: Colors.black12, height: 20),
           _slipRow('Wager', wager > 0 ? 'M ${wager.toStringAsFixed(2)}' : 'Friendly'),
           if (wager > 0) ...[

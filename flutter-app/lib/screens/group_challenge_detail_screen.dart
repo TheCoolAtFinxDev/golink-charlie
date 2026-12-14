@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
+import 'package:golink_app/utils/markets.dart';
 import 'package:golink_app/utils/app_dialog.dart';
 import 'package:intl/intl.dart';
 
@@ -103,13 +104,16 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
 
-  String _predLabel(String pred, String home, String away) {
-    switch (pred) {
-      case 'HOME_WIN': return '$home Win';
-      case 'AWAY_WIN': return '$away Win';
-      default:         return 'Draw';
-    }
-  }
+  String _predLabel(String pred, String home, String away) => predictionLabel(pred, home: home, away: away);
+
+  Color _predColor(String pred) => switch (pred) {
+    'HOME_WIN' => Colors.blue,
+    'AWAY_WIN' => Colors.purple,
+    'DRAW'     => Colors.orange,
+    'YES' || 'OVER' => Colors.green,
+    'NO' || 'UNDER' => Colors.redAccent,
+    _          => Colors.grey,
+  };
 
   String _fmtDate(String iso) {
     try { return DateFormat('dd MMM yyyy  HH:mm').format(DateTime.parse(iso).toLocal()); } catch (_) { return iso; }
@@ -154,16 +158,15 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
     final status    = gc['status'] as String;
     final minFee    = (gc['minEntryFee'] as num).toDouble();
     final totalPot  = (gc['totalPot'] as num? ?? 0).toDouble();
+    final market    = gc['market'] as String? ?? 'MATCH_RESULT';
+    final options   = marketOptions(market);
+    double stakeOn(String o) => (breakdown[o] as num? ?? 0).toDouble();
     final locked    = gc['entryLocked'] as bool? ?? false;
     final home      = match['homeTeam'] as String;
     final away      = match['awayTeam'] as String;
     final isOpen    = status == 'OPEN' && match['status'] == 'SCHEDULED' && !locked;
     final alreadyJoined = myEntry != null;
 
-    // Breakdown by amount (for bar)
-    final hwAmt = (breakdown['HOME_WIN'] as num? ?? 0).toDouble();
-    final awAmt = (breakdown['AWAY_WIN'] as num? ?? 0).toDouble();
-    final drAmt = (breakdown['DRAW'] as num? ?? 0).toDouble();
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -185,6 +188,15 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
           _matchCard(match, home, away, cs),
           const SizedBox(height: 16),
 
+          // Market
+          Row(children: [
+            const Icon(Icons.category_outlined, size: 16, color: Colors.black45),
+            const SizedBox(width: 6),
+            Text(marketName(market), style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.black54)),
+            if (market != 'MATCH_RESULT') const Text('  · 90-minute score', style: TextStyle(color: Colors.black38, fontSize: 12)),
+          ]),
+          const SizedBox(height: 12),
+
           // Prize pool card
           _prizeCard(totalPot, minFee, entries.length, cs),
           const SizedBox(height: 16),
@@ -192,12 +204,12 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
           // Breakdown bar (by stake amount)
           const Text('Stake Distribution', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
           const SizedBox(height: 10),
-          _breakdownBar(hwAmt, drAmt, awAmt, totalPot, home, away),
+          _breakdownBar(options, stakeOn, totalPot, home, away),
           const SizedBox(height: 20),
 
           // My entry
           if (alreadyJoined) ...[
-            _myEntryCard(myEntry!, home, away, totalPot, cs),
+            _myEntryCard(myEntry!, home, away, totalPot, stakeOn(myEntry['prediction'] as String), cs),
             const SizedBox(height: 16),
 
             // Top-up section
@@ -228,11 +240,10 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
             else ...[
               _sectionHeader('Pick Your Side', Icons.how_to_vote_outlined, cs.primary),
               const SizedBox(height: 12),
-              _predButton('HOME_WIN', '$home Wins', Colors.blue, home, away),
-              const SizedBox(height: 8),
-              _predButton('DRAW', 'Draw', Colors.orange, home, away),
-              const SizedBox(height: 8),
-              _predButton('AWAY_WIN', '$away Wins', Colors.purple, home, away),
+              for (final o in options) ...[
+                _predButton(o, _predLabel(o, home, away), _predColor(o), home, away),
+                const SizedBox(height: 8),
+              ],
               const SizedBox(height: 16),
               _sectionHeader('Your Stake', Icons.attach_money, Colors.green),
               const SizedBox(height: 8),
@@ -316,19 +327,16 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
     ]),
   );
 
-  Widget _breakdownBar(double hw, double dr, double aw, double total, String home, String away) {
+  Widget _breakdownBar(List<String> options, double Function(String) stakeOn, double total, String home, String away) {
     if (total <= 0) return const Text('No entries yet', style: TextStyle(color: Colors.black38, fontSize: 13));
     return Column(children: [
       ClipRRect(borderRadius: BorderRadius.circular(6), child: Row(children: [
-        if (hw > 0) Expanded(flex: (hw * 100 / total).round(), child: Container(height: 14, color: Colors.blue)),
-        if (dr > 0) Expanded(flex: (dr * 100 / total).round(), child: Container(height: 14, color: Colors.orange)),
-        if (aw > 0) Expanded(flex: (aw * 100 / total).round(), child: Container(height: 14, color: Colors.purple)),
+        for (final o in options)
+          if (stakeOn(o) > 0) Expanded(flex: (stakeOn(o) * 100 / total).round().clamp(1, 100), child: Container(height: 14, color: _predColor(o))),
       ])),
       const SizedBox(height: 8),
       Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        _bdLabel(home, hw, total, Colors.blue),
-        _bdLabel('Draw', dr, total, Colors.orange),
-        _bdLabel(away, aw, total, Colors.purple),
+        for (final o in options) _bdLabel(o == 'HOME_WIN' ? home : o == 'AWAY_WIN' ? away : _predLabel(o, home, away), stakeOn(o), total, _predColor(o)),
       ]),
     ]);
   }
@@ -343,12 +351,12 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
     ]);
   }
 
-  Widget _myEntryCard(Map<String, dynamic> entry, String home, String away, double totalPot, ColorScheme cs) {
+  Widget _myEntryCard(Map<String, dynamic> entry, String home, String away, double totalPot, double sideStake, ColorScheme cs) {
     final myAmount = (entry['amount'] as num).toDouble();
     final pred     = entry['prediction'] as String;
     final result   = entry['result'] as String?;
     final payout   = (entry['payout'] as num?)?.toDouble();
-    final predColor = pred == 'HOME_WIN' ? Colors.blue : pred == 'AWAY_WIN' ? Colors.purple : Colors.orange;
+    final predColor = _predColor(pred);
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -376,7 +384,7 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
             const SizedBox(width: 32),
             Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               const Text('Est. Payout*', style: TextStyle(color: Colors.black38, fontSize: 11)),
-              Text('M ${_estimatedPayout(myAmount, totalPot, myAmount).toStringAsFixed(2)}',
+              Text('M ${_estimatedPayout(myAmount, totalPot, sideStake > 0 ? sideStake : myAmount).toStringAsFixed(2)}',
                   style: const TextStyle(color: Colors.amber, fontWeight: FontWeight.bold, fontSize: 15)),
             ]),
           ],
@@ -466,7 +474,7 @@ class _GroupChallengeDetailScreenState extends State<GroupChallengeDetailScreen>
     final amount = (e['amount'] as num).toDouble();
     final result = e['result'] as String?;
     final payout = (e['payout'] as num?)?.toDouble();
-    final predColor = pred == 'HOME_WIN' ? Colors.blue : pred == 'AWAY_WIN' ? Colors.purple : Colors.orange;
+    final predColor = _predColor(pred);
     final pct = totalPot > 0 ? (amount / totalPot * 100).round() : 0;
 
     return Container(

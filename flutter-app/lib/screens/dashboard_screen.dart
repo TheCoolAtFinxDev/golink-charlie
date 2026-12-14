@@ -283,14 +283,14 @@ class _HomeTabState extends State<_HomeTab> {
         ),
         const SizedBox(height: 8),
         if (!eligible)
-          const Text('Earn points: invite pals (+5), complete challies (+10), deposit funds (+0.05/M), get likes (+2) & comments (+1)', style: TextStyle(color: Colors.black38, fontSize: 11)),
-        if (eligible && vrStatus != 'APPROVED') ...[
+          const Text('Reach the target to post public challenges. Earn points: invite pals (+5), complete challies (+10), deposit funds (+0.05/M), get likes (+2) & comments (+1)', style: TextStyle(color: Colors.black38, fontSize: 11)),
+        if (vrStatus != 'APPROVED') ...[
           const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
             child: ElevatedButton.icon(
               icon: const Icon(Icons.verified_outlined, size: 16),
-              label: const Text('Apply for Verification'),
+              label: const Text('Verify ID — needed to withdraw'),
               style: ElevatedButton.styleFrom(backgroundColor: kCoral, foregroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
               onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => VerificationScreen(scoreData: _scoreData!))).then((ok) { if (ok == true) { widget.onRefresh(); _loadScore(); } }),
             ),

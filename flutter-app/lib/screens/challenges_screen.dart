@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
+import 'package:golink_app/utils/markets.dart';
 import 'package:golink_app/utils/app_dialog.dart';
 import 'package:golink_app/screens/challenge_detail_screen.dart';
 import 'package:golink_app/screens/challenge_wizard_screen.dart';
@@ -193,7 +194,7 @@ class _OneVOneTabState extends State<_OneVOneTab> {
           Row(children: [
             Icon(Icons.sports_soccer, size: 14, color: cs.onSurface.withOpacity(0.5)),
             const SizedBox(width: 4),
-            Text('Prediction: ${(c['prediction'] as String).replaceAll('_', ' ')}',
+            Text('${c['market'] != null && c['market'] != 'MATCH_RESULT' ? '${marketName(c['market'] as String)}: ' : 'Prediction: '}${predictionLabel(c['prediction'] as String)}',
                 style: TextStyle(fontSize: 12, color: cs.onSurface.withOpacity(0.6))),
           ]),
           if (c['result'] != null) ...[
@@ -440,11 +441,6 @@ class _GroupTabState extends State<_GroupTab> {
     ]);
   }
 
-  String _predLabel(String pred, String home, String away) {
-    switch (pred) {
-      case 'HOME_WIN': return '$home Win';
-      case 'AWAY_WIN': return '$away Win';
-      default:         return 'Draw';
-    }
-  }
+  String _predLabel(String pred, String home, String away) => predictionLabel(pred, home: home, away: away);
+
 }

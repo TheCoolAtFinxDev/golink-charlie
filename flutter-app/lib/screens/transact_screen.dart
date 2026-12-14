@@ -2,25 +2,30 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
 import 'package:golink_app/utils/app_dialog.dart';
+import 'package:golink_app/utils/dob_picker.dart';
+import 'package:golink_app/screens/verification_screen.dart';
 
 enum _Mode { none, deposit, withdraw }
 
 class _PayMethod {
-  final String id;
+  final String id; // rail sent to the API
   final String label;
   final String subtitle;
   final IconData icon;
   final Color color;
-  final bool needsPhone;
-  const _PayMethod(this.id, this.label, this.subtitle, this.icon, this.color, {this.needsPhone = true});
+  const _PayMethod(this.id, this.label, this.subtitle, this.icon, this.color);
 }
 
+// Rails supported by Golink Transact. Deposits: USSD push to the phone.
+// Withdrawals: paid out to the wallet (EcoCash payouts are routed via C-Pay by the backend).
 const _methods = [
-  _PayMethod('MPESA',    'M-Pesa',   'Safaricom mobile money',  Icons.phone_android,           Color(0xFF4CAF50), needsPhone: true),
-  _PayMethod('ECOCASH',  'EcoCash',  'Econet EcoCash wallet',   Icons.account_balance_wallet,  Color(0xFFE53935), needsPhone: true),
-  _PayMethod('CPAY',     'CPay',     'CPay digital payments',   Icons.credit_card,             Color(0xFF1E88E5), needsPhone: false),
-  _PayMethod('MYWALLET', 'MyWallet', 'MyWallet account',        Icons.wallet,                  Color(0xFF8E24AA), needsPhone: false),
+  _PayMethod('MPESA',   'M-Pesa',  'Vodacom M-Pesa Lesotho', Icons.phone_android,          Color(0xFF4CAF50)),
+  _PayMethod('ECOCASH', 'EcoCash', 'Econet EcoCash wallet',  Icons.account_balance_wallet, Color(0xFFE53935)),
+  _PayMethod('CPAY',    'C-Pay',   'C-Pay wallet',           Icons.credit_card,            Color(0xFF1E88E5)),
 ];
+
+const _pollEvery = Duration(seconds: 4);
+const _maxPolls = 30; // ~2 minutes; after that the server keeps reconciling on its own
 
 class TransactScreen extends StatefulWidget {
   const TransactScreen({super.key});
@@ -38,9 +43,10 @@ class _TransactScreenState extends State<TransactScreen> {
 
   bool _loading = false;
 
-  // EcoCash live-payment polling
-  String? _pendingRequestId;
-  String? _ecoStatus; // PENDING | COMPLETED | FAILED | TIMEOUT
+  // Async payment tracking
+  String? _requestId;      // client idempotency key for the current attempt
+  String? _payStatus;      // PROCESSING | FAILED | TIMEOUT
+  String? _payError;
   Timer? _pollTimer;
 
   @override
@@ -51,102 +57,168 @@ class _TransactScreenState extends State<TransactScreen> {
     super.dispose();
   }
 
+  void _resetPayment() {
+    _pollTimer?.cancel();
+    _requestId = null;
+    _payStatus = null;
+    _payError = null;
+  }
+
+  String _err(Object e) => e.toString().replaceFirst('Exception: ', '');
+
+  double? _validAmount() {
+    final amount = double.tryParse(_amountCtrl.text.trim());
+    if (amount == null || amount <= 0 || (amount * 100).roundToDouble() != amount * 100) {
+      AppDialog.warning(context, title: 'Invalid Amount', message: 'Enter an amount greater than 0 with at most 2 decimals.');
+      return null;
+    }
+    return amount;
+  }
+
+  bool _validPhone() {
+    final digits = _phoneCtrl.text.replaceAll(RegExp(r'\D'), '');
+    final ok = digits.length == 8 || (digits.length == 11 && digits.startsWith('266'));
+    if (!ok) {
+      AppDialog.warning(context, title: 'Phone Number', message: 'Enter your 8-digit Lesotho mobile number.');
+    }
+    return ok;
+  }
+
   // ─── Deposit ──────────────────────────────────────────────────────────────
 
   Future<void> _submitDeposit() async {
-    final amount = double.tryParse(_amountCtrl.text.trim());
-    if (amount == null || amount <= 0) {
-      AppDialog.warning(context, title: 'Invalid Amount', message: 'Enter an amount greater than 0.');
-      return;
-    }
-    if (_selectedMethod!.needsPhone && _phoneCtrl.text.trim().isEmpty) {
-      AppDialog.warning(context, title: 'Phone Required', message: 'Enter your ${_selectedMethod!.label} number.');
-      return;
-    }
+    final amount = _validAmount();
+    if (amount == null || !_validPhone()) return;
 
-    setState(() { _loading = true; _ecoStatus = null; _pendingRequestId = null; });
+    setState(() { _loading = true; _payStatus = null; _payError = null; _requestId ??= ApiService.newRequestId(); });
     try {
-      final res = await ApiService.deposit(
-        amount,
-        msisdn: _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
-        provider: _selectedMethod!.id,
-      );
-
-      if (res['status'] == 'COMPLETED') {
-        if (mounted) {
-          Navigator.pop(context, true);
-          AppDialog.success(context, title: 'Deposit Successful!', message: 'M ${amount.toStringAsFixed(2)} added to your wallet.');
-        }
+      final res = await ApiService.deposit(amount, phone: _phoneCtrl.text.trim(), rail: _selectedMethod!.id, requestId: _requestId);
+      _handlePayment(res, amount, deposit: true);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      if (e.code == 'DOB_REQUIRED') {
+        await _askDateOfBirthThenRetry();
       } else {
-        // Live EcoCash — needs polling
-        final requestId = res['requestId'] as String;
-        setState(() { _loading = false; _pendingRequestId = requestId; _ecoStatus = 'PENDING'; });
-        _startPolling(requestId, amount);
+        _resetPayment();
+        AppDialog.error(context, title: 'Deposit Failed', message: e.message);
       }
     } catch (e) {
+      // Network error: keep the same requestId so a retry cannot create a second payment.
       if (mounted) {
         setState(() => _loading = false);
-        AppDialog.error(context, title: 'Deposit Failed', message: e.toString().replaceFirst('Exception: ', ''));
+        AppDialog.error(context, title: 'Deposit Failed', message: _err(e));
       }
     }
   }
 
-  void _startPolling(String requestId, double amount) {
-    _pollTimer?.cancel();
-    int attempts = 0;
-    _pollTimer = Timer.periodic(const Duration(seconds: 4), (timer) async {
-      attempts++;
-      if (attempts > 20) {
-        timer.cancel();
-        if (mounted) setState(() => _ecoStatus = 'TIMEOUT');
-        return;
-      }
-      try {
-        final res = await ApiService.confirmDeposit(requestId);
-        final status = res['status'] as String;
-        if (status == 'COMPLETED') {
-          timer.cancel();
-          if (mounted) {
-            Navigator.pop(context, true);
-            AppDialog.success(context, title: 'Deposit Confirmed!', message: 'M ${amount.toStringAsFixed(2)} added to your wallet.');
-          }
-        } else if (status == 'FAILED') {
-          timer.cancel();
-          if (mounted) setState(() => _ecoStatus = 'FAILED');
-        }
-      } catch (_) {}
-    });
+  Future<void> _askDateOfBirthThenRetry() async {
+    final ok = await AppDialog.confirm(
+      context,
+      title: 'Date of Birth Required',
+      message: 'GoLink is for adults (18+). Add your date of birth to continue.',
+      confirmLabel: 'Add date of birth',
+    );
+    if (!ok || !mounted) return;
+    final dob = await pickDateOfBirth(context);
+    if (dob == null || !mounted) return;
+    try {
+      await ApiService.setDateOfBirth(dob);
+      if (mounted) await _submitDeposit();
+    } catch (e) {
+      if (mounted) AppDialog.error(context, title: 'Could not save', message: _err(e));
+    }
   }
 
   // ─── Withdraw ─────────────────────────────────────────────────────────────
 
   Future<void> _submitWithdraw() async {
-    final amount = double.tryParse(_amountCtrl.text.trim());
-    if (amount == null || amount <= 0) {
-      AppDialog.warning(context, title: 'Invalid Amount', message: 'Enter an amount greater than 0.');
-      return;
-    }
+    final amount = _validAmount();
+    if (amount == null || !_validPhone()) return;
     final confirmed = await AppDialog.confirm(
       context,
       title: 'Confirm Withdrawal',
-      message: 'Withdraw M ${amount.toStringAsFixed(2)} from your wallet?',
+      message: 'Send M ${amount.toStringAsFixed(2)} to ${_selectedMethod!.label} ${_phoneCtrl.text.trim()}?',
       confirmLabel: 'Withdraw',
     );
     if (!confirmed || !mounted) return;
 
-    setState(() => _loading = true);
+    setState(() { _loading = true; _payStatus = null; _payError = null; _requestId ??= ApiService.newRequestId(); });
     try {
-      await ApiService.withdraw(amount);
-      if (mounted) {
-        Navigator.pop(context, true);
-        AppDialog.success(context, title: 'Withdrawal Successful!', message: 'M ${amount.toStringAsFixed(2)} withdrawn.');
+      final res = await ApiService.withdraw(amount, phone: _phoneCtrl.text.trim(), rail: _selectedMethod!.id, requestId: _requestId);
+      _handlePayment(res, amount, deposit: false);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _resetPayment();
+      if (e.statusCode == 403) {
+        final go = await AppDialog.confirm(
+          context,
+          title: 'Verify Your Identity',
+          message: 'Withdrawals need an approved ID check. It only takes a few minutes.',
+          confirmLabel: 'Verify now',
+        );
+        if (go && mounted) {
+          Navigator.push(context, MaterialPageRoute(builder: (_) => const VerificationScreen()));
+        }
+      } else {
+        AppDialog.error(context, title: 'Withdrawal Failed', message: e.message);
       }
     } catch (e) {
       if (mounted) {
         setState(() => _loading = false);
-        AppDialog.error(context, title: 'Withdrawal Failed', message: e.toString().replaceFirst('Exception: ', ''));
+        AppDialog.error(context, title: 'Withdrawal Failed', message: _err(e));
       }
     }
+  }
+
+  // ─── Shared payment status handling ───────────────────────────────────────
+
+  void _handlePayment(Map<String, dynamic> p, double amount, {required bool deposit}) {
+    if (!mounted) return;
+    final status = p['status'] as String?;
+    if (status == 'SUCCEEDED') {
+      _done(amount, deposit: deposit);
+    } else if (status == 'FAILED' || status == 'CANCELLED') {
+      setState(() { _loading = false; _payStatus = 'FAILED'; _payError = p['failureReason'] as String?; _requestId = null; });
+    } else {
+      setState(() { _loading = false; _payStatus = 'PROCESSING'; });
+      _startPolling(p['id'] as String, amount, deposit: deposit);
+    }
+  }
+
+  void _startPolling(String paymentId, double amount, {required bool deposit}) {
+    _pollTimer?.cancel();
+    int attempts = 0;
+    _pollTimer = Timer.periodic(_pollEvery, (timer) async {
+      if (++attempts > _maxPolls) {
+        timer.cancel();
+        if (mounted) setState(() => _payStatus = 'TIMEOUT');
+        return;
+      }
+      try {
+        final p = await ApiService.getPayment(paymentId);
+        final status = p['status'] as String?;
+        if (status == 'SUCCEEDED') {
+          timer.cancel();
+          _done(amount, deposit: deposit);
+        } else if (status == 'FAILED' || status == 'CANCELLED') {
+          timer.cancel();
+          if (mounted) setState(() { _payStatus = 'FAILED'; _payError = p['failureReason'] as String?; _requestId = null; });
+        }
+      } catch (_) {/* keep polling */}
+    });
+  }
+
+  void _done(double amount, {required bool deposit}) {
+    if (!mounted) return;
+    _resetPayment();
+    Navigator.pop(context, true);
+    AppDialog.success(
+      context,
+      title: deposit ? 'Deposit Received!' : 'Withdrawal Sent!',
+      message: deposit ? 'M ${amount.toStringAsFixed(2)} added to your wallet.' : 'M ${amount.toStringAsFixed(2)} sent to your wallet.',
+    );
   }
 
   // ─── Build ────────────────────────────────────────────────────────────────
@@ -165,10 +237,10 @@ class _TransactScreenState extends State<TransactScreen> {
           onPressed: () {
             if (_mode == _Mode.none) {
               Navigator.pop(context);
-            } else if (_mode == _Mode.deposit && _selectedMethod != null) {
-              setState(() { _selectedMethod = null; _amountCtrl.clear(); _phoneCtrl.clear(); _ecoStatus = null; });
+            } else if (_selectedMethod != null) {
+              setState(() { _selectedMethod = null; _amountCtrl.clear(); _resetPayment(); });
             } else {
-              setState(() { _mode = _Mode.none; _selectedMethod = null; _amountCtrl.clear(); _phoneCtrl.clear(); _ecoStatus = null; });
+              setState(() { _mode = _Mode.none; _amountCtrl.clear(); _phoneCtrl.clear(); _resetPayment(); });
             }
           },
         ),
@@ -177,9 +249,7 @@ class _TransactScreenState extends State<TransactScreen> {
         padding: const EdgeInsets.all(20),
         child: _mode == _Mode.none
             ? _buildModeSelector(cs)
-            : _mode == _Mode.deposit
-                ? (_selectedMethod == null ? _buildMethodPicker(cs) : _buildDepositForm(cs))
-                : _buildWithdrawForm(cs),
+            : (_selectedMethod == null ? _buildMethodPicker(cs) : _buildForm(cs)),
       ),
     );
   }
@@ -227,10 +297,12 @@ class _TransactScreenState extends State<TransactScreen> {
   // ─── Payment method picker ────────────────────────────────────────────────
 
   Widget _buildMethodPicker(ColorScheme cs) {
+    final deposit = _mode == _Mode.deposit;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('Select Payment Method', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      Text(deposit ? 'Pay From' : 'Send To', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
       const SizedBox(height: 8),
-      const Text('Choose how you want to deposit funds', style: TextStyle(color: Colors.black38, fontSize: 13)),
+      Text(deposit ? 'Choose the wallet you will pay from' : 'Choose the wallet to receive your winnings',
+          style: const TextStyle(color: Colors.black38, fontSize: 13)),
       const SizedBox(height: 24),
       ..._methods.map((m) => _methodCard(m, cs)),
     ]);
@@ -238,7 +310,7 @@ class _TransactScreenState extends State<TransactScreen> {
 
   Widget _methodCard(_PayMethod m, ColorScheme cs) {
     return GestureDetector(
-      onTap: () => setState(() { _selectedMethod = m; _amountCtrl.clear(); _phoneCtrl.clear(); }),
+      onTap: () => setState(() { _selectedMethod = m; _amountCtrl.clear(); _resetPayment(); }),
       child: Container(
         margin: const EdgeInsets.only(bottom: 14),
         padding: const EdgeInsets.all(18),
@@ -265,12 +337,25 @@ class _TransactScreenState extends State<TransactScreen> {
     );
   }
 
-  // ─── Deposit form ─────────────────────────────────────────────────────────
+  // ─── Deposit / withdraw form ──────────────────────────────────────────────
 
-  Widget _buildDepositForm(ColorScheme cs) {
+  InputDecoration _inputDeco(ColorScheme cs, Color color, {String? hint, String? prefixText, IconData? icon}) => InputDecoration(
+    hintText: hint,
+    prefixText: prefixText,
+    prefixStyle: TextStyle(color: color, fontWeight: FontWeight.bold),
+    prefixIcon: icon == null ? null : Icon(icon, color: color),
+    filled: true,
+    fillColor: cs.surface.withOpacity(0.5),
+    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: color.withOpacity(0.4))),
+    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: color)),
+  );
+
+  Widget _buildForm(ColorScheme cs) {
     final m = _selectedMethod!;
+    final deposit = _mode == _Mode.deposit;
+    final busy = _loading || _payStatus == 'PROCESSING';
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      // Method header
       Row(children: [
         Container(
           padding: const EdgeInsets.all(10),
@@ -279,162 +364,88 @@ class _TransactScreenState extends State<TransactScreen> {
         ),
         const SizedBox(width: 14),
         Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(m.label, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: m.color)),
+          Text(deposit ? 'Deposit via ${m.label}' : 'Withdraw to ${m.label}', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: m.color)),
           Text(m.subtitle, style: const TextStyle(color: Colors.black38, fontSize: 12)),
         ]),
       ]),
       const SizedBox(height: 28),
 
-      // Phone number (if needed)
-      if (m.needsPhone) ...[
-        Text('${m.label} Number', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black54)),
-        const SizedBox(height: 10),
-        TextField(
-          controller: _phoneCtrl,
-          keyboardType: TextInputType.phone,
-          decoration: InputDecoration(
-            hintText: 'e.g. 58000000',
-            prefixIcon: Icon(Icons.phone, color: m.color),
-            filled: true,
-            fillColor: cs.surface.withOpacity(0.5),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: m.color.withOpacity(0.4))),
-            focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: m.color)),
-          ),
-        ),
-        const SizedBox(height: 20),
-      ],
+      Text('${m.label} Number', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black54)),
+      const SizedBox(height: 10),
+      TextField(
+        controller: _phoneCtrl,
+        enabled: !busy,
+        keyboardType: TextInputType.phone,
+        decoration: _inputDeco(cs, m.color, hint: 'e.g. 5012 3456', icon: Icons.phone),
+      ),
+      const SizedBox(height: 20),
 
-      // Amount
       const Text('Amount (M)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black54)),
       const SizedBox(height: 10),
       TextField(
         controller: _amountCtrl,
+        enabled: !busy,
         keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: InputDecoration(
-          hintText: '0.00',
-          prefixText: 'M  ',
-          prefixStyle: TextStyle(color: m.color, fontWeight: FontWeight.bold),
-          filled: true,
-          fillColor: cs.surface.withOpacity(0.5),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: m.color.withOpacity(0.4))),
-          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: m.color)),
-        ),
+        onChanged: (_) => _requestId = null, // a different amount is a different payment
+        decoration: _inputDeco(cs, m.color, hint: '0.00', prefixText: 'M  '),
       ),
       const SizedBox(height: 12),
-
-      // Quick amount chips
-      Wrap(spacing: 8, children: [20, 50, 100, 200, 500].map((v) => ActionChip(
+      Wrap(spacing: 8, children: (deposit ? [20, 50, 100, 200, 500] : [20, 50, 100, 200]).map((v) => ActionChip(
         label: Text('M $v', style: TextStyle(color: m.color, fontWeight: FontWeight.w600, fontSize: 12)),
         backgroundColor: m.color.withOpacity(0.1),
         side: BorderSide(color: m.color.withOpacity(0.3)),
-        onPressed: () => setState(() => _amountCtrl.text = v.toString()),
+        onPressed: busy ? null : () => setState(() { _amountCtrl.text = v.toString(); _requestId = null; }),
       )).toList()),
       const SizedBox(height: 28),
 
-      // EcoCash pending status
-      if (_ecoStatus == 'PENDING') ...[
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(color: Colors.orange.withOpacity(0.12), borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.orange.withOpacity(0.3))),
-          child: const Row(children: [
-            SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.orange)),
-            SizedBox(width: 14),
-            Expanded(child: Text('USSD prompt sent — approve the payment on your phone', style: TextStyle(color: Colors.orange, fontSize: 13))),
-          ]),
-        ),
+      if (_payStatus == 'PROCESSING') ...[
+        _statusBox(Colors.orange, spinner: true,
+            text: deposit ? 'Approve the payment prompt on your phone…' : 'Sending your withdrawal…'),
         const SizedBox(height: 20),
-      ] else if (_ecoStatus == 'FAILED' || _ecoStatus == 'TIMEOUT') ...[
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(color: Colors.red.withOpacity(0.12), borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.red.withOpacity(0.3))),
-          child: Row(children: [
-            const Icon(Icons.error_outline, color: Colors.red, size: 20),
-            const SizedBox(width: 12),
-            Text(_ecoStatus == 'TIMEOUT' ? 'Payment timed out — please try again' : 'Payment failed — please try again', style: const TextStyle(color: Colors.red, fontSize: 13)),
-          ]),
-        ),
+      ] else if (_payStatus == 'TIMEOUT') ...[
+        _statusBox(Colors.orange, icon: Icons.schedule,
+            text: deposit
+                ? 'Still waiting for confirmation. Your wallet updates automatically once the payment completes.'
+                : 'Your withdrawal is still processing. If it fails, the money is returned to your wallet automatically.'),
+        const SizedBox(height: 20),
+      ] else if (_payStatus == 'FAILED') ...[
+        _statusBox(Colors.red, icon: Icons.error_outline,
+            text: '${deposit ? 'Payment' : 'Withdrawal'} failed${_payError != null ? ': $_payError' : ''}${deposit ? '' : ' — the money is back in your wallet'}.'),
         const SizedBox(height: 20),
       ],
 
       SizedBox(
         width: double.infinity,
         child: ElevatedButton(
-          onPressed: (_loading || _ecoStatus == 'PENDING') ? null : _submitDeposit,
+          onPressed: busy ? null : (deposit ? _submitDeposit : _submitWithdraw),
           style: ElevatedButton.styleFrom(
-            backgroundColor: m.color,
+            backgroundColor: deposit ? m.color : Colors.orange,
             foregroundColor: Colors.white,
             padding: const EdgeInsets.symmetric(vertical: 16),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
           child: _loading
               ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-              : Text('Deposit via ${m.label}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+              : Text(deposit ? 'Deposit via ${m.label}' : 'Confirm Withdrawal', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
         ),
       ),
+      if (!deposit) ...[
+        const SizedBox(height: 14),
+        const Text('Withdrawals require a verified ID. Minimum M 5.00.', style: TextStyle(color: Colors.black38, fontSize: 12)),
+      ],
     ]);
   }
 
-  // ─── Withdraw form ────────────────────────────────────────────────────────
-
-  Widget _buildWithdrawForm(ColorScheme cs) {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.orange.withOpacity(0.15)),
-          child: const Icon(Icons.arrow_upward_rounded, color: Colors.orange, size: 22),
-        ),
+  Widget _statusBox(Color color, {required String text, bool spinner = false, IconData? icon}) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(14), border: Border.all(color: color.withOpacity(0.3))),
+      child: Row(children: [
+        if (spinner) SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: color))
+        else Icon(icon, color: color, size: 20),
         const SizedBox(width: 14),
-        const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Withdraw Funds', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: Colors.orange)),
-          Text('Cash out your winnings', style: TextStyle(color: Colors.black38, fontSize: 12)),
-        ]),
+        Expanded(child: Text(text, style: TextStyle(color: color, fontSize: 13))),
       ]),
-      const SizedBox(height: 28),
-
-      const Text('Amount (M)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14, color: Colors.black54)),
-      const SizedBox(height: 10),
-      TextField(
-        controller: _amountCtrl,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        decoration: InputDecoration(
-          hintText: '0.00',
-          prefixText: 'M  ',
-          prefixStyle: const TextStyle(color: Colors.orange, fontWeight: FontWeight.bold),
-          filled: true,
-          fillColor: cs.surface.withOpacity(0.5),
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-          enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide(color: Colors.orange.withOpacity(0.4))),
-          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Colors.orange)),
-        ),
-      ),
-      const SizedBox(height: 12),
-
-      Wrap(spacing: 8, children: [20, 50, 100, 200].map((v) => ActionChip(
-        label: Text('M $v', style: const TextStyle(color: Colors.orange, fontWeight: FontWeight.w600, fontSize: 12)),
-        backgroundColor: Colors.orange.withOpacity(0.1),
-        side: BorderSide(color: Colors.orange.withOpacity(0.3)),
-        onPressed: () => setState(() => _amountCtrl.text = v.toString()),
-      )).toList()),
-      const SizedBox(height: 28),
-
-      SizedBox(
-        width: double.infinity,
-        child: ElevatedButton(
-          onPressed: _loading ? null : _submitWithdraw,
-          style: ElevatedButton.styleFrom(
-            backgroundColor: Colors.orange,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          ),
-          child: _loading
-              ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-              : const Text('Confirm Withdrawal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        ),
-      ),
-    ]);
+    );
   }
 }

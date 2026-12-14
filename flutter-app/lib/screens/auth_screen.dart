@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:golink_app/services/api_service.dart';
+import 'package:golink_app/utils/dob_picker.dart';
 import 'package:golink_app/screens/dashboard_screen.dart';
 import 'package:golink_app/main.dart' show kCoral;
 
@@ -15,6 +16,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _usernameCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
+  String? _dob; // YYYY-MM-DD, register only (18+)
   bool _loading = false;
   String? _error;
 
@@ -40,8 +42,16 @@ class _AuthScreenState extends State<AuthScreen> {
         setState(() => _error = 'Username is required');
         return;
       }
+      if (password.length < 8) {
+        setState(() => _error = 'Password must be at least 8 characters');
+        return;
+      }
       if (_confirmCtrl.text != password) {
         setState(() => _error = 'Passwords do not match');
+        return;
+      }
+      if (_dob == null) {
+        setState(() => _error = 'Date of birth is required (18+ only)');
         return;
       }
     }
@@ -52,7 +62,7 @@ class _AuthScreenState extends State<AuthScreen> {
       if (_isLogin) {
         res = await ApiService.login(email, password);
       } else {
-        res = await ApiService.register(email, _usernameCtrl.text.trim(), password);
+        res = await ApiService.register(email, _usernameCtrl.text.trim(), password, _dob!);
       }
       await ApiService.saveToken(res['token'] as String);
       if (!mounted) return;
@@ -119,6 +129,8 @@ class _AuthScreenState extends State<AuthScreen> {
                 if (!_isLogin) ...[
                   const SizedBox(height: 16),
                   _field(_confirmCtrl, 'Confirm Password', TextInputType.text, obscure: true),
+                  const SizedBox(height: 16),
+                  _dobField(),
                   const SizedBox(height: 4),
                 ],
                 // Forgot Password (login only)
@@ -188,6 +200,24 @@ class _AuthScreenState extends State<AuthScreen> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _dobField() {
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () async {
+        final dob = await pickDateOfBirth(context);
+        if (dob != null) setState(() { _dob = dob; _error = null; });
+      },
+      child: InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Date of birth (18+)',
+          suffixIcon: const Icon(Icons.cake_outlined, color: kCoral),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+        child: Text(_dob ?? 'Select', style: TextStyle(color: _dob == null ? Colors.black38 : Colors.black87)),
       ),
     );
   }
