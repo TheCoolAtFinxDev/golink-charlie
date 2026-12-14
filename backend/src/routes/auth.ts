@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import prisma from '../lib/prisma';
+import { isAdult } from '../lib/age';
 
 const router = Router();
 const SALT_ROUNDS = 10;
@@ -42,10 +43,19 @@ const SALT_ROUNDS = 10;
  */
 router.post('/register', async (req: Request, res: Response): Promise<void> => {
   try {
-    const { email, username, password } = req.body;
+    const { email, username, password, dateOfBirth } = req.body;
 
-    if (!email || !username || !password) {
-      res.status(400).json({ error: 'Email, username, and password are required' });
+    if (!email || !username || !password || !dateOfBirth) {
+      res.status(400).json({ error: 'Email, username, password and date of birth are required' });
+      return;
+    }
+    if (typeof password !== 'string' || password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters' });
+      return;
+    }
+    const age = isAdult(dateOfBirth);
+    if (!age.ok) {
+      res.status(400).json({ error: age.error });
       return;
     }
 
@@ -63,8 +73,8 @@ router.post('/register', async (req: Request, res: Response): Promise<void> => {
     const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
 
     const user = await prisma.user.create({
-      data: { email, username, passwordHash },
-      select: { id: true, email: true, username: true, winningsBalance: true, createdAt: true },
+      data: { email, username, passwordHash, dateOfBirth: age.dob },
+      select: { id: true, email: true, username: true, winningsBalanceCents: true, isVerified: true, dateOfBirth: true, createdAt: true },
     });
 
     const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET as string, { expiresIn: '30d' });
@@ -126,7 +136,7 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
     const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET as string, { expiresIn: '30d' });
 
     res.json({
-      user: { id: user.id, email: user.email, username: user.username, winningsBalance: user.winningsBalance },
+      user: { id: user.id, email: user.email, username: user.username, winningsBalanceCents: user.winningsBalanceCents, isVerified: user.isVerified, dateOfBirth: user.dateOfBirth },
       token,
     });
   } catch (err) {

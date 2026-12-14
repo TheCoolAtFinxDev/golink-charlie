@@ -6,6 +6,7 @@ import swaggerUi from 'swagger-ui-express';
 import swaggerJsdoc from 'swagger-jsdoc';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
+import { moneyResponses } from './lib/money';
 
 import authRoutes from './routes/auth';
 import userRoutes from './routes/users';
@@ -14,6 +15,7 @@ import challengeRoutes from './routes/challenges';
 import groupChallengeRoutes from './routes/groupChallenges';
 import verificationRoutes from './routes/verification';
 import publicChallengeRoutes from './routes/publicChallenges';
+import paymentRoutes from './routes/payments';
 
 /**
  * Express app without side effects (no listen, no poller), so tests can import it directly.
@@ -62,6 +64,9 @@ app.use(express.json({
   verify: (req, _res, buf) => { (req as any).rawBody = buf; },
 }));
 
+// Money is stored in integer cents; responses are converted back to Maloti (xCents → x).
+app.use(moneyResponses);
+
 // Brute-force protection on credential endpoints. Disabled under test.
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -90,5 +95,6 @@ app.use('/api/challenges', challengeRoutes);
 app.use('/api/group-challenges', groupChallengeRoutes);
 app.use('/api/verification', verificationRoutes);
 app.use('/api/public-challenges', publicChallengeRoutes);
+app.use('/api/payments', paymentRoutes);
 
 export default app;

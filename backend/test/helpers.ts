@@ -15,6 +15,7 @@ export async function resetDb() {
   await prisma.challengeLike.deleteMany();
   await prisma.challengeComment.deleteMany();
   await prisma.transaction.deleteMany();
+  await prisma.payment.deleteMany();
   await prisma.groupChallengeEntry.deleteMany();
   await prisma.groupChallenge.deleteMany();
   await prisma.challenge.deleteMany();
@@ -36,11 +37,12 @@ export async function makeUser(opts: { balance?: number; admin?: boolean; verifi
       passwordHash: '!',
       isAdmin: !!opts.admin,
       isVerified: !!opts.verified,
-      winningsBalance: opts.balance ?? 0,
+      winningsBalanceCents: Math.round((opts.balance ?? 0) * 100),
+      dateOfBirth: '1990-01-01',
     },
   });
   if (opts.balance) {
-    await prisma.transaction.create({ data: { userId: u.id, type: 'DEPOSIT', amount: opts.balance, description: 'test funding' } });
+    await prisma.transaction.create({ data: { userId: u.id, type: 'DEPOSIT', amountCents: Math.round(opts.balance * 100), description: 'test funding' } });
   }
   const token = jwt.sign({ userId: u.id }, process.env.JWT_SECRET as string);
   return { id: u.id, token, auth: ['Authorization', `Bearer ${token}`] };
@@ -60,25 +62,25 @@ export async function makeMatch(opts: { startInMinutes?: number; status?: string
 
 export async function balance(userId: string): Promise<number> {
   const u = await prisma.user.findUnique({ where: { id: userId } });
-  return u?.winningsBalance ?? 0;
+  return (u?.winningsBalanceCents ?? 0) / 100; // Maloti, exact to the cent
 }
 
 export const platformBalance = () => balance(PLATFORM_USER_ID);
 
 /** Sum of every balance in the system, platform included. Settlement must not change it. */
 export async function totalMoney(): Promise<number> {
-  const r = await prisma.user.aggregate({ _sum: { winningsBalance: true } });
-  return round(r._sum.winningsBalance ?? 0);
+  const r = await prisma.user.aggregate({ _sum: { winningsBalanceCents: true } });
+  return (r._sum.winningsBalanceCents ?? 0) / 100;
 }
 
 export const round = (n: number) => Math.round(n * 100) / 100;
 
 /** Core invariant: every account's balance equals the sum of its completed ledger rows. */
 export async function expectBooksBalance() {
-  const users = await prisma.user.findMany({ select: { id: true, username: true, winningsBalance: true } });
+  const users = await prisma.user.findMany({ select: { id: true, username: true, winningsBalanceCents: true } });
   for (const u of users) {
-    const s = await prisma.transaction.aggregate({ where: { userId: u.id, status: 'COMPLETED' }, _sum: { amount: true } });
-    expect(round(s._sum.amount ?? 0), `ledger vs balance for ${u.username}`).toBe(round(u.winningsBalance));
+    const s = await prisma.transaction.aggregate({ where: { userId: u.id, status: 'COMPLETED' }, _sum: { amountCents: true } });
+    expect(s._sum.amountCents ?? 0, `ledger vs balance for ${u.username}`).toBe(u.winningsBalanceCents); // exact integers
   }
 }
 

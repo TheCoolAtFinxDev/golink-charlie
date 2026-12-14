@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
 import { apiFootball } from '../lib/apiFootball';
-import { DomainError, debit, sendError } from '../lib/money';
+import { DomainError, debit, sendError, parseMoney, fmt } from '../lib/money';
 import { reconcileClosedMatches, declineChallengeTx, hasKickedOff, creditPlatform, PLATFORM_USER_ID } from '../lib/settlement';
 import { applyFixtureUpdate } from '../lib/matchPoller';
 
@@ -110,9 +110,9 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
-    const wager = wagerAmount ?? 0;
-    if (typeof wager !== 'number' || !Number.isFinite(wager) || wager < 0) {
-      res.status(400).json({ error: 'wagerAmount must be a non-negative number' });
+    const wager = parseMoney(wagerAmount ?? 0, { allowZero: true }); // cents
+    if (wager === null) {
+      res.status(400).json({ error: 'wagerAmount must be a non-negative amount with at most 2 decimals' });
       return;
     }
 
@@ -123,7 +123,7 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
           receiverId,
           matchId,
           prediction,
-          wagerAmount: wager,
+          wagerAmountCents: wager,
         },
         include: {
           match: true,
@@ -135,7 +135,7 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
       if (wager > 0) {
         await debit(tx, req.userId as string, wager, 'Insufficient balance to place wager');
         await tx.transaction.create({
-          data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -wager, challengeId: newChallenge.id, description: `Wager locked` }
+          data: { userId: req.userId as string, type: 'STAKE_LOCK', amountCents: -wager, challengeId: newChallenge.id, description: `Wager locked` }
         });
       }
 
@@ -172,10 +172,11 @@ router.post('/preview', authenticate, async (req: AuthRequest, res: Response): P
 
     const sender = await prisma.user.findUnique({
       where: { id: req.userId },
-      select: { id: true, username: true, winningsBalance: true },
+      select: { id: true, username: true, winningsBalanceCents: true },
     });
-    const wager = wagerAmount || 0;
-    if (wager > 0 && (!sender || sender.winningsBalance < wager)) {
+    const wager = parseMoney(wagerAmount ?? 0, { allowZero: true });
+    if (wager === null) { res.status(400).json({ error: 'wagerAmount must be a non-negative amount with at most 2 decimals' }); return; }
+    if (wager > 0 && (!sender || sender.winningsBalanceCents < wager)) {
       res.status(400).json({ error: 'Insufficient balance to place wager' });
       return;
     }
@@ -191,8 +192,8 @@ router.post('/preview', authenticate, async (req: AuthRequest, res: Response): P
       sender: { id: sender?.id, username: sender?.username },
       receiver,
       prediction,
-      wagerAmount: wager,
-      potentialWinnings: wager > 0 ? +(wager * 2 * 0.9).toFixed(2) : 0,
+      wagerAmountCents: wager,
+      potentialWinningsCents: wager * 2 - Math.round(wager * 2 * 0.1),
     });
   } catch (err) {
     console.error(err);
@@ -264,10 +265,10 @@ router.patch('/:id/respond', authenticate, async (req: AuthRequest, res: Respons
           data: { status: 'ACCEPTED' },
         });
         if (claimed.count !== 1) throw new DomainError(409, 'Challenge is no longer pending');
-        if (challenge.wagerAmount > 0) {
-          await debit(tx, req.userId as string, challenge.wagerAmount, 'Insufficient balance to accept challenge');
+        if (challenge.wagerAmountCents > 0) {
+          await debit(tx, req.userId as string, challenge.wagerAmountCents, 'Insufficient balance to accept challenge');
           await tx.transaction.create({
-            data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -challenge.wagerAmount, challengeId: challenge.id, description: `Wager locked` },
+            data: { userId: req.userId as string, type: 'STAKE_LOCK', amountCents: -challenge.wagerAmountCents, challengeId: challenge.id, description: `Wager locked` },
           });
         }
       }
@@ -337,7 +338,7 @@ router.get('/:id', authenticate, async (req: AuthRequest, res: Response): Promis
 });
 
 // POST /api/challenges/:id/query-score — live score query, charges 55 cents
-const SCORE_QUERY_COST = 0.55;
+const SCORE_QUERY_COST_CENTS = 55;
 router.post('/:id/query-score', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const challenge = await prisma.challenge.findUnique({
@@ -362,11 +363,11 @@ router.post('/:id/query-score', authenticate, async (req: AuthRequest, res: Resp
     }
 
     await prisma.$transaction(async (tx) => {
-      await debit(tx, req.userId as string, SCORE_QUERY_COST, `Insufficient balance. Score query costs M ${SCORE_QUERY_COST.toFixed(2)}`);
+      await debit(tx, req.userId as string, SCORE_QUERY_COST_CENTS, `Insufficient balance. Score query costs ${fmt(SCORE_QUERY_COST_CENTS)}`);
       await tx.transaction.create({
-        data: { userId: req.userId as string, type: 'SCORE_QUERY', amount: -SCORE_QUERY_COST, challengeId: challenge.id, description: `Live score query: ${challenge.match.homeTeam} vs ${challenge.match.awayTeam}` },
+        data: { userId: req.userId as string, type: 'SCORE_QUERY', amountCents: -SCORE_QUERY_COST_CENTS, challengeId: challenge.id, description: `Live score query: ${challenge.match.homeTeam} vs ${challenge.match.awayTeam}` },
       });
-      await creditPlatform(tx, SCORE_QUERY_COST, 'SCORE_QUERY', { challengeId: challenge.id }, 'Live score query revenue');
+      await creditPlatform(tx, SCORE_QUERY_COST_CENTS, 'SCORE_QUERY', { challengeId: challenge.id }, 'Live score query revenue');
     });
 
     const f = fixtures[0];
@@ -377,7 +378,7 @@ router.post('/:id/query-score', authenticate, async (req: AuthRequest, res: Resp
       awayScore: f.goals.away,
       status: f.fixture.status.long,
       elapsed: f.fixture.status.elapsed,
-      cost: SCORE_QUERY_COST,
+      costCents: SCORE_QUERY_COST_CENTS,
     });
   } catch (err) {
     sendError(res, err);

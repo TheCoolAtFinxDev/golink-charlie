@@ -1,9 +1,9 @@
 import { Router, Response } from 'express';
-import { randomUUID } from 'crypto';
 import prisma from '../lib/prisma';
 import { authenticate, AuthRequest } from '../middleware/auth';
-import { payMerchant, checkTransaction } from '../services/ecocash';
-import { debit, isPositiveAmount, sendError } from '../lib/money';
+import { parseMoney, sendError } from '../lib/money';
+import { startDeposit, startWithdrawal, refreshPayment, normalizePhone } from '../lib/payments/service';
+import { isAdult } from '../lib/age';
 import { PLATFORM_USER_ID } from '../lib/settlement';
 
 const router = Router();
@@ -80,7 +80,7 @@ router.get('/me', authenticate, async (req: AuthRequest, res: Response): Promise
   try {
     const user = await prisma.user.findUnique({
       where: { id: req.userId },
-      select: { id: true, email: true, username: true, winningsBalance: true, createdAt: true },
+      select: { id: true, email: true, username: true, winningsBalanceCents: true, isVerified: true, dateOfBirth: true, createdAt: true },
     });
 
     if (!user) {
@@ -207,222 +207,77 @@ router.get('/friends/requests', authenticate, async (req: AuthRequest, res: Resp
   }
 });
 
-/**
- * @openapi
- * /api/users/deposit:
- *   post:
- *     summary: Make a mock deposit to increase winnings balance
- *     tags: [Wallet]
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required:
- *               - amount
- *             properties:
- *               amount:
- *                 type: number
- *                 minimum: 0.01
- *     responses:
- *       200:
- *         description: Updated balance
- *       400:
- *         description: Invalid amount
- *       401:
- *         description: Unauthorized
- *       500:
- *         description: Internal server error
- */
-// POST /api/users/deposit
-// Mock mode (ECOCASH_MOCK=true): credits balance immediately — no USSD prompt.
-// Live mode: initiates EcoCash pay-merchant; client polls /deposit/confirm/:requestId.
+// ─── Wallet: deposits & withdrawals via the payment provider (Golink Transact) ─────────
+// Body (Maloti): { amount, phone, rail, requestId? }
+//   rail     deposit: MPESA | ECOCASH | CPAY      withdrawal: MPESA | CPAY | ECOCASH (via C-Pay)
+//   phone    Lesotho mobile number (8 digits or 266XXXXXXXX)
+//   requestId optional client key — retrying with the same one returns the same payment
+// Response: the Payment ({ id, status: PENDING|PROCESSING|SUCCEEDED|FAILED, amount, … }) plus winningsBalance.
+// Mobile money is asynchronous: poll GET /api/payments/:id until status is final.
+
+function paymentView(p: any, balanceCents?: number) {
+  const { idempotencyKey, ...rest } = p;
+  return { ...rest, requestId: p.id, ...(balanceCents !== undefined ? { winningsBalanceCents: balanceCents } : {}) };
+}
+
+async function balanceOf(userId: string) {
+  return (await prisma.user.findUnique({ where: { id: userId }, select: { winningsBalanceCents: true } }))?.winningsBalanceCents ?? 0;
+}
+
 router.post('/deposit', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { amount, msisdn, provider = 'ECOCASH' } = req.body as { amount: number; msisdn?: string; provider?: string };
-    if (!isPositiveAmount(amount)) {
-      res.status(400).json({ error: 'Valid amount is required' });
-      return;
+    const { amount, phone, msisdn, rail, provider, requestId } = req.body ?? {};
+    const cents = parseMoney(amount);
+    if (cents === null) { res.status(400).json({ error: 'amount must be positive with at most 2 decimals' }); return; }
+    const normalized = normalizePhone(phone ?? msisdn);
+    if (!normalized) { res.status(400).json({ error: 'A valid Lesotho phone number is required' }); return; }
+
+    const user = await prisma.user.findUnique({ where: { id: req.userId }, select: { dateOfBirth: true } });
+    if (!user?.dateOfBirth) {
+      res.status(403).json({ error: 'Add your date of birth before depositing', code: 'DOB_REQUIRED' }); return;
     }
 
-    const validProviders = ['ECOCASH', 'MPESA', 'CPAY', 'MYWALLET'];
-    if (!validProviders.includes(provider)) {
-      res.status(400).json({ error: `provider must be one of: ${validProviders.join(', ')}` });
-      return;
-    }
-
-    // Mock crediting is OFF unless explicitly enabled per environment. Previously any
-    // non-EcoCash provider credited the balance for free in every environment.
-    //   ECOCASH_MOCK=true  → EcoCash deposits credit immediately (UAT)
-    //   PAYMENTS_MOCK=true → M-Pesa / CPay / MyWallet deposits credit immediately (UAT)
-    const isMock = provider === 'ECOCASH'
-      ? process.env.ECOCASH_MOCK === 'true'
-      : process.env.PAYMENTS_MOCK === 'true';
-    if (!isMock && provider !== 'ECOCASH') {
-      res.status(501).json({ error: `${provider} deposits are not yet available` });
-      return;
-    }
-    if (isMock) {
-      const updatedUser = await prisma.$transaction(async (tx) => {
-        const u = await tx.user.update({
-          where: { id: req.userId },
-          data: { winningsBalance: { increment: amount } },
-          select: { id: true, winningsBalance: true },
-        });
-        await tx.transaction.create({
-          data: { userId: req.userId as string, type: 'DEPOSIT', amount, status: 'COMPLETED', description: `${provider} deposit` },
-        });
-        return u;
-      });
-      res.json({ status: 'COMPLETED', winningsBalance: updatedUser.winningsBalance });
-      return;
-    }
-
-    // Live EcoCash flow
-    if (!msisdn || typeof msisdn !== 'string') {
-      res.status(400).json({ error: 'Phone number (msisdn) is required for EcoCash' });
-      return;
-    }
-
-    const requestId = randomUUID();
-    await prisma.transaction.create({
-      data: {
-        userId: req.userId as string,
-        type: 'DEPOSIT',
-        amount,
-        status: 'PENDING',
-        description: `ecocash:${requestId}`,
-      },
+    const payment = await startDeposit(req.userId as string, cents, String(rail ?? provider ?? 'MPESA').toUpperCase(), normalized, requestId);
+    res.status(payment.status === 'FAILED' ? 402 : 200).json({
+      ...paymentView(payment, await balanceOf(req.userId as string)),
+      message: payment.status === 'SUCCEEDED' ? 'Deposit received' : payment.status === 'FAILED' ? (payment.failureReason ?? 'Payment failed') : 'Approve the payment prompt on your phone',
     });
-    await payMerchant(msisdn, amount, requestId);
-    res.json({ requestId, message: 'USSD payment prompt sent — approve on your phone' });
-  } catch (err: any) {
-    console.error(err);
-    const msg = err?.response?.data?.message ?? err?.message ?? 'Failed to initiate payment';
-    res.status(502).json({ error: msg });
+  } catch (err) {
+    sendError(res, err);
   }
 });
 
-// GET /api/users/deposit/confirm/:requestId — polls EcoCash status and credits balance on success
+// GET /api/users/deposit/confirm/:requestId — legacy polling endpoint (Flutter); prefer GET /api/payments/:id
 router.get('/deposit/confirm/:requestId', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { requestId } = req.params;
-
-    const tx = await prisma.transaction.findFirst({
-      where: {
-        userId: req.userId,
-        description: `ecocash:${requestId}`,
-        status: 'PENDING',
-      },
+    const p = await prisma.payment.findFirst({ where: { id: req.params.requestId as string, userId: req.userId as string } });
+    if (!p) { res.status(404).json({ error: 'Deposit not found' }); return; }
+    const fresh = await refreshPayment(p.id);
+    const legacy = fresh.status === 'SUCCEEDED' ? 'COMPLETED' : fresh.status === 'FAILED' || fresh.status === 'CANCELLED' ? 'FAILED' : 'PENDING';
+    res.status(legacy === 'FAILED' ? 402 : 200).json({
+      ...paymentView(fresh, await balanceOf(req.userId as string)),
+      status: legacy,
+      ...(legacy === 'FAILED' ? { error: fresh.failureReason ?? 'Payment failed' } : {}),
     });
-
-    if (!tx) {
-      res.status(404).json({ error: 'Pending deposit not found' });
-      return;
-    }
-
-    const ecoStatus = await checkTransaction(requestId as string);
-    const code = ecoStatus?.transaction?.code ?? ecoStatus?.code;
-
-    if (code === '200' || code === 200) {
-      // Payment confirmed — credit balance and mark transaction complete
-      await prisma.$transaction(async (db) => {
-        // Claim PENDING → COMPLETED first; concurrent polls of the same requestId credit once.
-        const claimed = await db.transaction.updateMany({
-          where: { id: tx.id, status: 'PENDING' },
-          data: { status: 'COMPLETED' },
-        });
-        if (claimed.count !== 1) return;
-        await db.user.update({
-          where: { id: req.userId },
-          data: { winningsBalance: { increment: tx.amount } },
-        });
-      });
-
-      const user = await prisma.user.findUnique({
-        where: { id: req.userId },
-        select: { winningsBalance: true },
-      });
-      res.json({ status: 'COMPLETED', winningsBalance: user?.winningsBalance });
-      return;
-    }
-
-    // Still pending or failed
-    const failed = code && code !== '100' && code !== 100;
-    if (failed) {
-      await prisma.transaction.updateMany({ where: { id: tx.id, status: 'PENDING' }, data: { status: 'FAILED' } });
-      res.status(402).json({ status: 'FAILED', error: ecoStatus?.message ?? 'Payment failed' });
-      return;
-    }
-
-    res.json({ status: 'PENDING' });
-  } catch (err: any) {
-    console.error(err);
-    const msg = err?.response?.data?.message ?? err?.message ?? 'Failed to check payment status';
-    res.status(502).json({ error: msg });
+  } catch (err) {
+    sendError(res, err);
   }
 });
 
-/**
- * @openapi
- * /api/users/withdraw:
- *   post:
- *     summary: Make a mock withdrawal from winnings balance
- *     tags: [Wallet]
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required:
- *               - amount
- *             properties:
- *               amount:
- *                 type: number
- *                 minimum: 0.01
- *     responses:
- *       200:
- *         description: Updated balance
- *       400:
- *         description: Invalid amount or insufficient balance
- *       401:
- *         description: Unauthorized
- *       500:
- *         description: Internal server error
- */
+// POST /api/users/withdraw — requires approved KYC. Funds are held immediately and refunded if the payout fails.
 router.post('/withdraw', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { amount } = req.body;
-    if (!isPositiveAmount(amount)) {
-      res.status(400).json({ error: 'Valid amount is required' });
-      return;
-    }
+    const { amount, phone, msisdn, rail, requestId } = req.body ?? {};
+    const cents = parseMoney(amount);
+    if (cents === null) { res.status(400).json({ error: 'amount must be positive with at most 2 decimals' }); return; }
+    const normalized = normalizePhone(phone ?? msisdn);
+    if (!normalized) { res.status(400).json({ error: 'A valid Lesotho phone number is required' }); return; }
 
-    // No payout rail is wired yet (step 3 item 6). Simulated withdrawals take real money out of
-    // the balance and pay nothing, so they are off unless explicitly enabled for UAT.
-    if (process.env.WITHDRAWALS_MOCK !== 'true') {
-      res.status(501).json({ error: 'Withdrawals are not yet available' });
-      return;
-    }
-    const updatedUser = await prisma.$transaction(async (tx) => {
-      await debit(tx, req.userId as string, amount);
-      const u = await tx.user.findUnique({
-        where: { id: req.userId },
-        select: { id: true, winningsBalance: true },
-      });
-      await tx.transaction.create({
-        data: { userId: req.userId as string, type: 'WITHDRAWAL', amount: -amount, description: 'Withdrawal to bank' },
-      });
-      return u;
+    const payment = await startWithdrawal(req.userId as string, cents, String(rail ?? 'MPESA').toUpperCase(), normalized, requestId);
+    res.status(payment.status === 'FAILED' ? 402 : 200).json({
+      ...paymentView(payment, await balanceOf(req.userId as string)),
+      message: payment.status === 'SUCCEEDED' ? 'Withdrawal sent' : payment.status === 'FAILED' ? `Withdrawal failed and was refunded: ${payment.failureReason ?? ''}` : 'Withdrawal is being processed',
     });
-
-    res.json(updatedUser);
   } catch (err) {
     sendError(res, err);
   }
@@ -445,11 +300,19 @@ router.get('/transactions', authenticate, async (req: AuthRequest, res: Response
 // PATCH /api/users/profile — update bio and favoriteTeams
 router.patch('/profile', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { bio, favoriteTeams } = req.body as { bio?: string; favoriteTeams?: string };
+    const { bio, favoriteTeams, dateOfBirth } = req.body as { bio?: string; favoriteTeams?: string; dateOfBirth?: string };
+    let dob: string | undefined;
+    if (dateOfBirth !== undefined) {
+      const me = await prisma.user.findUnique({ where: { id: req.userId as string }, select: { dateOfBirth: true } });
+      if (me?.dateOfBirth) { res.status(400).json({ error: 'Date of birth is already set' }); return; }
+      const check = isAdult(dateOfBirth);
+      if (!check.ok) { res.status(400).json({ error: check.error }); return; }
+      dob = check.dob;
+    }
     const updated = await prisma.user.update({
       where: { id: req.userId as string },
-      data: { bio: bio ?? undefined, favoriteTeams: favoriteTeams ?? undefined },
-      select: { id: true, username: true, email: true, bio: true, favoriteTeams: true, winningsBalance: true },
+      data: { bio: bio ?? undefined, favoriteTeams: favoriteTeams ?? undefined, dateOfBirth: dob },
+      select: { id: true, username: true, email: true, bio: true, favoriteTeams: true, dateOfBirth: true, winningsBalanceCents: true },
     });
     res.json(updated);
   } catch (err) {

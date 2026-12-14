@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'path';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
 import { computeVerificationScore, isEligibleForVerification, VERIFICATION_THRESHOLD } from '../lib/verificationScore';
+import { isAdult } from '../lib/age';
 
 const router = Router();
 const UPLOADS_DIR = join(process.cwd(), 'uploads', 'ids');
@@ -63,9 +64,16 @@ router.post('/apply', authenticate, async (req: AuthRequest, res: Response): Pro
       return;
     }
 
-    const score = await computeVerificationScore(req.userId as string);
-    if (!isEligibleForVerification(score)) {
-      res.status(403).json({ error: `Verification not yet unlocked. Score: ${Math.round(score)}/${VERIFICATION_THRESHOLD}` });
+    // KYC is open to every user: an approved ID is required to withdraw.
+    // (The engagement score now only gates making challenges public — see publicChallenges.ts.)
+    const age = isAdult(dateOfBirth);
+    if (!age.ok) {
+      res.status(400).json({ error: age.error });
+      return;
+    }
+    const me = await prisma.user.findUnique({ where: { id: req.userId }, select: { dateOfBirth: true } });
+    if (me?.dateOfBirth && me.dateOfBirth !== dateOfBirth) {
+      res.status(400).json({ error: 'Date of birth does not match your account' });
       return;
     }
 
@@ -133,7 +141,12 @@ router.patch('/admin/:id', authenticate, requireAdmin, async (req: AuthRequest, 
         data: { status: action, reviewNotes, reviewedAt: new Date() },
       });
       if (action === 'APPROVED') {
-        await tx.user.update({ where: { id: r.userId }, data: { isVerified: true } });
+        const u = await tx.user.findUnique({ where: { id: r.userId }, select: { dateOfBirth: true } });
+        await tx.user.update({
+          where: { id: r.userId },
+          // An approved ID also records the date of birth for legacy accounts that never gave one.
+          data: { isVerified: true, ...(u?.dateOfBirth ? {} : { dateOfBirth: r.dateOfBirth }) },
+        });
       }
       return r;
     });

@@ -100,7 +100,7 @@ describe('group pools', () => {
 describe('public challenge backers', () => {
   let sender: TestUser, receiver: TestUser;
   beforeEach(async () => {
-    sender = await makeUser({ balance: 100, verified: true });
+    sender = await makeUser({ balance: 100, verified: true, admin: true }); // admin: bypasses the public-challenge score gate
     receiver = await makeUser({ balance: 100 });
   });
 

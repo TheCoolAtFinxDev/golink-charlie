@@ -1,8 +1,8 @@
 import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, AuthRequest } from '../middleware/auth';
-import { DomainError, debit, isUniqueViolation, sendError } from '../lib/money';
-import { computeTrendingScore, TRENDING_SCORE_THRESHOLD } from '../lib/verificationScore';
+import { DomainError, debit, isUniqueViolation, sendError, parseMoney, fmt } from '../lib/money';
+import { computeTrendingScore, TRENDING_SCORE_THRESHOLD, computeVerificationScore, isEligibleForVerification, VERIFICATION_THRESHOLD } from '../lib/verificationScore';
 
 const router = Router();
 
@@ -13,20 +13,20 @@ const CHALLENGE_INCLUDE = {
   match: true,
   sender:   { select: { id: true, username: true, isVerified: true } },
   receiver: { select: { id: true, username: true, isVerified: true } },
-  follows:  { select: { id: true, userId: true, supportedId: true, prediction: true, amount: true, result: true, payout: true } },
+  follows:  { select: { id: true, userId: true, supportedId: true, prediction: true, amountCents: true, result: true, payoutCents: true } },
   likes:    { select: { userId: true } },
   comments: { include: { user: { select: { id: true, username: true, isVerified: true } } }, orderBy: { createdAt: 'asc' as const } },
 };
 
 function buildPublicChallenge(c: any, userId: string) {
   const myFollow = c.follows?.find((f: any) => f.userId === userId) ?? null;
-  const followerPot = c.follows?.reduce((s: number, f: any) => s + f.amount, 0) ?? 0;
+  const followerPotCents = c.follows?.reduce((s: number, f: any) => s + f.amountCents, 0) ?? 0;
   const followerCount = c.follows?.length ?? 0;
   const breakdown = {
-    [c.senderId]:   c.follows?.filter((f: any) => f.supportedId === c.senderId).reduce((s: number, f: any) => s + f.amount, 0) ?? 0,
-    [c.receiverId]: c.follows?.filter((f: any) => f.supportedId === c.receiverId).reduce((s: number, f: any) => s + f.amount, 0) ?? 0,
+    [c.senderId]:   (c.follows?.filter((f: any) => f.supportedId === c.senderId).reduce((s: number, f: any) => s + f.amountCents, 0) ?? 0) / 100,
+    [c.receiverId]: (c.follows?.filter((f: any) => f.supportedId === c.receiverId).reduce((s: number, f: any) => s + f.amountCents, 0) ?? 0) / 100,
   };
-  return { ...c, myFollow, followerPot, followerCount, breakdown };
+  return { ...c, myFollow, followerPotCents, followerCount, breakdown };
 }
 
 // GET /api/public-challenges — public feed, sorted by trending score then pot size
@@ -35,7 +35,7 @@ router.get('/', authenticate, async (req: AuthRequest, res: Response): Promise<v
     const challenges = await prisma.challenge.findMany({
       where: { isPublic: true, status: { in: ['PENDING', 'ACCEPTED', 'RESOLVED'] } },
       include: CHALLENGE_INCLUDE,
-      orderBy: [{ isTrending: 'desc' }, { followerPot: 'desc' }, { createdAt: 'desc' }],
+      orderBy: [{ isTrending: 'desc' }, { followerPotCents: 'desc' }, { createdAt: 'desc' }],
       take: 50,
     });
 
@@ -71,20 +71,27 @@ router.patch('/:id/visibility', authenticate, async (req: AuthRequest, res: Resp
       res.status(400).json({ error: 'Cannot make a cancelled or declined challenge public' }); return;
     }
 
-    if (minFollowerBet !== undefined && (typeof minFollowerBet !== 'number' || !Number.isFinite(minFollowerBet) || minFollowerBet <= 0)) {
-      res.status(400).json({ error: 'minFollowerBet must be a positive number' }); return;
+    const minFollowerBetCents = minFollowerBet === undefined ? undefined : parseMoney(minFollowerBet);
+    if (minFollowerBetCents === null) {
+      res.status(400).json({ error: 'minFollowerBet must be positive with at most 2 decimals' }); return;
     }
 
     const user = await prisma.user.findUnique({ where: { id: req.userId } });
-    if (!user?.isVerified && !user?.isAdmin) {
-      res.status(403).json({ error: 'Only verified users can make challenges public' }); return;
+    if (!user?.isAdmin) {
+      if (!user?.isVerified) {
+        res.status(403).json({ error: 'Only verified users can make challenges public' }); return;
+      }
+      const score = await computeVerificationScore(req.userId as string);
+      if (!isEligibleForVerification(score)) {
+        res.status(403).json({ error: `Public challenges unlock at an engagement score of ${VERIFICATION_THRESHOLD} (yours: ${Math.round(score)})` }); return;
+      }
     }
 
     const updated = await prisma.challenge.update({
       where: { id: req.params.id as string },
       data: {
         isPublic,
-        minFollowerBet: minFollowerBet ?? challenge.minFollowerBet,
+        minFollowerBetCents: minFollowerBetCents ?? challenge.minFollowerBetCents,
       },
       include: CHALLENGE_INCLUDE,
     });
@@ -128,9 +135,10 @@ router.post('/:id/back', authenticate, async (req: AuthRequest, res: Response): 
       res.status(400).json({ error: 'Participants cannot back their own challenge' }); return;
     }
 
-    const betAmount = typeof amount === 'number' && Number.isFinite(amount) && amount > 0 ? amount : challenge.minFollowerBet;
-    if (betAmount < challenge.minFollowerBet) {
-      res.status(400).json({ error: `Minimum bet is M ${challenge.minFollowerBet.toFixed(2)}` }); return;
+    const betAmount = amount === undefined || amount === null ? challenge.minFollowerBetCents : parseMoney(amount); // cents
+    if (betAmount === null) { res.status(400).json({ error: 'amount must be positive with at most 2 decimals' }); return; }
+    if (betAmount < challenge.minFollowerBetCents) {
+      res.status(400).json({ error: `Minimum bet is ${fmt(challenge.minFollowerBetCents)}` }); return;
     }
 
     const existing = await prisma.challengeFollow.findUnique({
@@ -144,22 +152,22 @@ router.post('/:id/back', authenticate, async (req: AuthRequest, res: Response): 
     const follow = await prisma.$transaction(async (tx) => {
       const stillOpen = await tx.challenge.count({ where: { id: challenge.id, status: { in: ['PENDING', 'ACCEPTED'] } } });
       if (!stillOpen) throw new DomainError(400, 'Challenge is no longer open for backing');
-      await debit(tx, req.userId as string, betAmount, `Insufficient balance. You need M ${betAmount.toFixed(2)}`);
+      await debit(tx, req.userId as string, betAmount, `Insufficient balance. You need ${fmt(betAmount)}`);
       await tx.transaction.create({
-        data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -betAmount, challengeId: challenge.id, description: `Backed @${supportedId === challenge.senderId ? 'sender' : 'receiver'}` },
+        data: { userId: req.userId as string, type: 'STAKE_LOCK', amountCents: -betAmount, challengeId: challenge.id, description: `Backed @${supportedId === challenge.senderId ? 'sender' : 'receiver'}` },
       });
       const f = await tx.challengeFollow.create({
-        data: { challengeId: challenge.id, userId: req.userId as string, supportedId, prediction, amount: betAmount },
+        data: { challengeId: challenge.id, userId: req.userId as string, supportedId, prediction, amountCents: betAmount },
         include: { user: { select: { id: true, username: true } }, supported: { select: { id: true, username: true } } },
       });
 
       // Recompute pot + count + trending score
-      const allFollows = await tx.challengeFollow.findMany({ where: { challengeId: challenge.id }, select: { amount: true } });
-      const newPot   = allFollows.reduce((s, f) => s + f.amount, 0);
+      const allFollows = await tx.challengeFollow.findMany({ where: { challengeId: challenge.id }, select: { amountCents: true } });
+      const newPot   = allFollows.reduce((s, f) => s + f.amountCents, 0);
       const newCount = allFollows.length;
       await tx.challenge.update({
         where: { id: challenge.id },
-        data: { followerPot: newPot, followerCount: newCount },
+        data: { followerPotCents: newPot, followerCount: newCount },
       });
 
       return f;

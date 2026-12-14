@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
-import { DomainError, debit, isUniqueViolation, sendError } from '../lib/money';
+import { DomainError, debit, isUniqueViolation, sendError, parseMoney, fmt } from '../lib/money';
 import { cancelGroupChallenge } from '../lib/settlement';
 
 const router = Router();
@@ -19,15 +19,15 @@ function isEntryLocked(startTime: Date): boolean {
 }
 
 function buildResponse(gc: any, userId: string) {
-  const totalPot = gc.entries.reduce((s: number, e: any) => s + e.amount, 0);
+  const totalPotCents = gc.entries.reduce((s: number, e: any) => s + e.amountCents, 0);
   const myEntry  = gc.entries.find((e: any) => e.userId === userId) ?? null;
   const breakdown = {
-    HOME_WIN: gc.entries.filter((e: any) => e.prediction === 'HOME_WIN').reduce((s: number, e: any) => s + e.amount, 0),
-    AWAY_WIN: gc.entries.filter((e: any) => e.prediction === 'AWAY_WIN').reduce((s: number, e: any) => s + e.amount, 0),
-    DRAW:     gc.entries.filter((e: any) => e.prediction === 'DRAW').reduce((s: number, e: any) => s + e.amount, 0),
+    HOME_WIN: gc.entries.filter((e: any) => e.prediction === 'HOME_WIN').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
+    AWAY_WIN: gc.entries.filter((e: any) => e.prediction === 'AWAY_WIN').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
+    DRAW:     gc.entries.filter((e: any) => e.prediction === 'DRAW').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
   };
   const locked = isEntryLocked(gc.match.startTime);
-  return { ...gc, myEntry, entryCount: gc.entries.length, totalPot, breakdown, entryLocked: locked };
+  return { ...gc, myEntry, entryCount: gc.entries.length, totalPotCents, breakdown, entryLocked: locked };
 }
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
@@ -38,15 +38,16 @@ router.post('/', authenticate, requireAdmin, async (req: AuthRequest, res: Respo
     const { matchId, title, description, minEntryFee } = req.body as {
       matchId: string; title: string; description?: string; minEntryFee: number;
     };
-    if (!matchId || !title || !minEntryFee || minEntryFee <= 0) {
-      res.status(400).json({ error: 'matchId, title and minEntryFee are required' }); return;
+    const minEntryFeeCents = parseMoney(minEntryFee);
+    if (!matchId || !title || minEntryFeeCents === null) {
+      res.status(400).json({ error: 'matchId, title and a positive minEntryFee are required' }); return;
     }
     const match = await prisma.match.findUnique({ where: { id: matchId } });
     if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
     if (match.status !== 'SCHEDULED') { res.status(400).json({ error: 'Can only create group challenges for upcoming matches' }); return; }
 
     const gc = await prisma.groupChallenge.create({
-      data: { matchId, title, description, minEntryFee, status: 'OPEN' },
+      data: { matchId, title, description, minEntryFeeCents, status: 'OPEN' },
       include: { match: true, entries: true },
     });
     res.status(201).json(gc);
@@ -63,7 +64,7 @@ router.get('/', authenticate, async (req: AuthRequest, res: Response): Promise<v
       where,
       include: {
         match: true,
-        entries: { select: { id: true, userId: true, prediction: true, amount: true, result: true, payout: true } },
+        entries: { select: { id: true, userId: true, prediction: true, amountCents: true, result: true, payoutCents: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -81,7 +82,7 @@ router.get('/:id', authenticate, async (req: AuthRequest, res: Response): Promis
         match: true,
         entries: {
           include: { user: { select: { id: true, username: true } } },
-          orderBy: { amount: 'desc' },
+          orderBy: { amountCents: 'desc' },
         },
       },
     });
@@ -108,9 +109,10 @@ router.post('/:id/join', authenticate, async (req: AuthRequest, res: Response): 
       res.status(400).json({ error: `Entries locked — less than ${LOCK_MINUTES_BEFORE_KICKOFF} minutes to kickoff` }); return;
     }
 
-    const entryAmount = typeof amount === 'number' && amount > 0 ? amount : gc.minEntryFee;
-    if (entryAmount < gc.minEntryFee) {
-      res.status(400).json({ error: `Minimum entry is M ${gc.minEntryFee.toFixed(2)}` }); return;
+    const entryAmount = amount === undefined || amount === null ? gc.minEntryFeeCents : parseMoney(amount); // cents
+    if (entryAmount === null) { res.status(400).json({ error: 'amount must be positive with at most 2 decimals' }); return; }
+    if (entryAmount < gc.minEntryFeeCents) {
+      res.status(400).json({ error: `Minimum entry is ${fmt(gc.minEntryFeeCents)}` }); return;
     }
 
     const existing = await prisma.groupChallengeEntry.findUnique({
@@ -121,12 +123,12 @@ router.post('/:id/join', authenticate, async (req: AuthRequest, res: Response): 
     const entry = await prisma.$transaction(async (tx) => {
       const stillOpen = await tx.groupChallenge.count({ where: { id: gc.id, status: 'OPEN' } });
       if (!stillOpen) throw new DomainError(400, 'This group challenge is no longer open');
-      await debit(tx, req.userId as string, entryAmount, `Insufficient balance. You need M ${entryAmount.toFixed(2)}`);
+      await debit(tx, req.userId as string, entryAmount, `Insufficient balance. You need ${fmt(entryAmount)}`);
       await tx.transaction.create({
-        data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -entryAmount, groupChallengeId: gc.id, description: `Entry: ${gc.title}` },
+        data: { userId: req.userId as string, type: 'STAKE_LOCK', amountCents: -entryAmount, groupChallengeId: gc.id, description: `Entry: ${gc.title}` },
       });
       return tx.groupChallengeEntry.create({
-        data: { groupChallengeId: gc.id, userId: req.userId as string, prediction, amount: entryAmount },
+        data: { groupChallengeId: gc.id, userId: req.userId as string, prediction, amountCents: entryAmount },
         include: { user: { select: { id: true, username: true } } },
       });
     });
@@ -142,8 +144,9 @@ router.post('/:id/join', authenticate, async (req: AuthRequest, res: Response): 
 router.post('/:id/topup', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { topUpAmount } = req.body as { topUpAmount: number };
-    if (!topUpAmount || topUpAmount <= 0) {
-      res.status(400).json({ error: 'topUpAmount must be greater than 0' }); return;
+    const topUpCents = parseMoney(topUpAmount);
+    if (topUpCents === null) {
+      res.status(400).json({ error: 'topUpAmount must be positive with at most 2 decimals' }); return;
     }
 
     const gc = await prisma.groupChallenge.findUnique({
@@ -161,20 +164,17 @@ router.post('/:id/topup', authenticate, async (req: AuthRequest, res: Response):
     });
     if (!entry) { res.status(404).json({ error: 'You have not joined this group challenge yet' }); return; }
 
-    if (typeof topUpAmount !== 'number' || !Number.isFinite(topUpAmount)) {
-      res.status(400).json({ error: 'topUpAmount must be a number' }); return;
-    }
 
     const updated = await prisma.$transaction(async (tx) => {
       const stillOpen = await tx.groupChallenge.count({ where: { id: gc.id, status: 'OPEN' } });
       if (!stillOpen) throw new DomainError(400, 'This group challenge is no longer open');
-      await debit(tx, req.userId as string, topUpAmount, `Insufficient balance. Top-up requires M ${topUpAmount.toFixed(2)}`);
+      await debit(tx, req.userId as string, topUpCents, `Insufficient balance. Top-up requires ${fmt(topUpCents)}`);
       await tx.transaction.create({
-        data: { userId: req.userId as string, type: 'STAKE_LOCK', amount: -topUpAmount, groupChallengeId: gc.id, description: `Top-up: ${gc.title}` },
+        data: { userId: req.userId as string, type: 'STAKE_LOCK', amountCents: -topUpCents, groupChallengeId: gc.id, description: `Top-up: ${gc.title}` },
       });
       return tx.groupChallengeEntry.update({
         where: { groupChallengeId_userId: { groupChallengeId: gc.id, userId: req.userId as string } },
-        data: { amount: { increment: topUpAmount } },
+        data: { amountCents: { increment: topUpCents } },
         include: { user: { select: { id: true, username: true } } },
       });
     });

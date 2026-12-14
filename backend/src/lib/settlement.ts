@@ -4,12 +4,13 @@ import { DomainError } from './money';
 
 /**
  * Settlement engine — the only place that pays out, refunds or voids stakes.
+ * All amounts are integer cents.
  *
  * Rules
  *  - 1v1 is "sender vs the field": the sender wins if their prediction matches the outcome,
  *    otherwise the receiver wins (including a draw when the sender picked a team). There is
  *    no draw refund. Public backers follow the side they backed.
- *  - Group pools are 3-way; winners split the pool pro-rata; nobody right → full refund.
+ *  - Group pools: winners split the pool pro-rata; nobody right → full refund.
  *  - Fees and rounding remainders go to the platform account, so every settlement conserves
  *    money exactly: stakes in == payouts + platform revenue.
  *  - Every balance change has a matching COMPLETED Transaction row for the same user, so
@@ -19,15 +20,12 @@ import { DomainError } from './money';
  */
 
 type Tx = Prisma.TransactionClient;
-type Refs = { challengeId?: string; groupChallengeId?: string };
+type Refs = { challengeId?: string; groupChallengeId?: string; paymentId?: string };
 
 export const PLATFORM_USER_ID = 'platform';
 export const PLATFORM_FEE_RATE = 0.10;
 export const CREATOR_CUT_RATE = 0.02; // public challenges: kickback to the winning participant
 export const BACKER_SHARE_RATE = 0.88; // public challenges: pool for winning backers
-
-const toCents = (m: number) => Math.round(m * 100);
-const fromCents = (c: number) => c / 100;
 
 export interface SettlementSummary {
   expired: number;
@@ -44,11 +42,11 @@ export interface VoidSummary {
 
 // ─── Ledger primitives ────────────────────────────────────────────────────────
 
-/** Credit a user and write the matching ledger row. */
-async function credit(tx: Tx, userId: string, amount: number, type: string, refs: Refs, description: string) {
-  if (amount <= 0) return;
-  await tx.user.update({ where: { id: userId }, data: { winningsBalance: { increment: amount } } });
-  await tx.transaction.create({ data: { userId, type, amount, description, ...refs } });
+/** Credit a user (cents) and write the matching ledger row. */
+export async function credit(tx: Tx, userId: string, cents: number, type: string, refs: Refs, description: string) {
+  if (cents <= 0) return;
+  await tx.user.update({ where: { id: userId }, data: { winningsBalanceCents: { increment: cents } } });
+  await tx.transaction.create({ data: { userId, type, amountCents: cents, description, ...refs } });
 }
 
 /** The platform's own account. Created on first use; it cannot log in (unusable password hash). */
@@ -66,19 +64,19 @@ export async function ensurePlatformAccount(tx: Tx | typeof prisma = prisma) {
 }
 
 /** Book platform revenue (fees, rounding remainders, paid queries) as a real credit. */
-export async function creditPlatform(tx: Tx, amount: number, type: string, refs: Refs, description: string) {
-  if (amount <= 0) return;
+export async function creditPlatform(tx: Tx, cents: number, type: string, refs: Refs, description: string) {
+  if (cents <= 0) return;
   await ensurePlatformAccount(tx);
-  await credit(tx, PLATFORM_USER_ID, amount, type, refs, description);
+  await credit(tx, PLATFORM_USER_ID, cents, type, refs, description);
 }
 
-/** Split `poolCents` pro-rata by stake (floored to the cent). Returns per-entry cents and the remainder. */
-function splitProRata<T extends { amount: number }>(entries: T[], poolCents: number) {
-  const totalStake = entries.reduce((s, e) => s + toCents(e.amount), 0);
-  const shares = entries.map((e) => Math.floor((toCents(e.amount) * poolCents) / totalStake));
-  const remainder = poolCents - shares.reduce((s, c) => s + c, 0);
-  return { shares, remainder };
+/** Split `poolCents` pro-rata by stake (floored to the cent). The caller books the remainder. */
+function splitProRata(entries: { amountCents: number }[], poolCents: number): number[] {
+  const totalStake = entries.reduce((s, e) => s + e.amountCents, 0);
+  return entries.map((e) => Math.floor((e.amountCents * poolCents) / totalStake));
 }
+
+const feeOf = (potCents: number) => Math.round(potCents * PLATFORM_FEE_RATE);
 
 // ─── Public-challenge backers ─────────────────────────────────────────────────
 
@@ -88,12 +86,10 @@ const UNSETTLED_FOLLOW = { OR: [{ result: null }, { result: 'PROCESSING' }] };
 
 /** Claim all unsettled follows of a challenge, or abort the whole transaction. */
 async function claimFollows(tx: Tx, challengeId: string, as: string) {
-  const follows = await tx.challengeFollow.findMany({
-    where: { challengeId, OR: [{ result: null }, { result: 'PROCESSING' }] },
-  });
+  const follows = await tx.challengeFollow.findMany({ where: { challengeId, ...UNSETTLED_FOLLOW } });
   if (!follows.length) return follows;
   const claimed = await tx.challengeFollow.updateMany({
-    where: { id: { in: follows.map((f) => f.id) }, OR: [{ result: null }, { result: 'PROCESSING' }] },
+    where: { id: { in: follows.map((f) => f.id) }, ...UNSETTLED_FOLLOW },
     data: { result: as },
   });
   // Throwing (not returning) rolls back the partial claim — never leave rows half-claimed.
@@ -105,8 +101,8 @@ async function claimFollows(tx: Tx, challengeId: string, as: string) {
 export async function refundFollows(tx: Tx, challengeId: string, reason: string): Promise<number> {
   const follows = await claimFollows(tx, challengeId, 'REFUNDED');
   for (const f of follows) {
-    await tx.challengeFollow.update({ where: { id: f.id }, data: { payout: f.amount } });
-    await credit(tx, f.userId, f.amount, 'REFUND', { challengeId }, reason);
+    await tx.challengeFollow.update({ where: { id: f.id }, data: { payoutCents: f.amountCents } });
+    await credit(tx, f.userId, f.amountCents, 'REFUND', { challengeId }, reason);
   }
   return follows.length;
 }
@@ -122,31 +118,28 @@ async function settleFollows(tx: Tx, challengeId: string, winnerUserId: string |
   if (!winners.length) {
     // Nobody backed the winning side — refund everyone, no fee.
     for (const f of follows) {
-      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'REFUNDED', payout: f.amount } });
-      await credit(tx, f.userId, f.amount, 'REFUND', { challengeId }, 'Refund: no backers on the winning side');
+      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'REFUNDED', payoutCents: f.amountCents } });
+      await credit(tx, f.userId, f.amountCents, 'REFUND', { challengeId }, 'Refund: no backers on the winning side');
     }
     return follows.length;
   }
 
-  const potCents = follows.reduce((s, f) => s + toCents(f.amount), 0);
+  const potCents = follows.reduce((s, f) => s + f.amountCents, 0);
   const creatorCents = Math.floor(potCents * CREATOR_CUT_RATE);
-  const backerPoolCents = Math.floor(potCents * BACKER_SHARE_RATE);
-  const { shares } = splitProRata(winners, backerPoolCents);
-  const paidCents = shares.reduce((s, c) => s + c, 0);
-  const platformCents = potCents - creatorCents - paidCents; // 10% fee + rounding remainder
+  const shares = splitProRata(winners, Math.floor(potCents * BACKER_SHARE_RATE));
+  const platformCents = potCents - creatorCents - shares.reduce((s, c) => s + c, 0); // 10% fee + remainder
 
-  await credit(tx, winnerUserId, fromCents(creatorCents), 'WINNING', { challengeId }, 'Creator kickback (2%) from public challenge');
+  await credit(tx, winnerUserId, creatorCents, 'WINNING', { challengeId }, 'Creator kickback (2%) from public challenge');
   for (const f of follows) {
     const i = winners.indexOf(f);
     if (i >= 0) {
-      const payout = fromCents(shares[i]);
-      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'WON', payout } });
-      await credit(tx, f.userId, payout, 'WINNING', { challengeId }, 'Won backing a public challenge');
+      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'WON', payoutCents: shares[i] } });
+      await credit(tx, f.userId, shares[i], 'WINNING', { challengeId }, 'Won backing a public challenge');
     } else {
-      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'LOST', payout: 0 } });
+      await tx.challengeFollow.update({ where: { id: f.id }, data: { result: 'LOST', payoutCents: 0 } });
     }
   }
-  await creditPlatform(tx, fromCents(platformCents), 'PLATFORM_FEE', { challengeId }, 'Platform fee (10%): public challenge backers');
+  await creditPlatform(tx, platformCents, 'PLATFORM_FEE', { challengeId }, 'Platform fee (10%): public challenge backers');
   return follows.length;
 }
 
@@ -169,11 +162,11 @@ async function resolveChallenge(challengeId: string, outcome: string, label: str
     if (claimed.count !== 1) return false;
 
     const winnerId = result === 'SENDER_WON' ? c.senderId : c.receiverId;
-    if (c.wagerAmount > 0) {
-      const potCents = toCents(c.wagerAmount) * 2;
-      const feeCents = Math.round(potCents * PLATFORM_FEE_RATE);
-      await credit(tx, winnerId, fromCents(potCents - feeCents), 'WINNING', { challengeId: c.id }, `Won: ${label}`);
-      await creditPlatform(tx, fromCents(feeCents), 'PLATFORM_FEE', { challengeId: c.id }, `Platform fee (10%): ${label}`);
+    if (c.wagerAmountCents > 0) {
+      const potCents = c.wagerAmountCents * 2;
+      const feeCents = feeOf(potCents);
+      await credit(tx, winnerId, potCents - feeCents, 'WINNING', { challengeId: c.id }, `Won: ${label}`);
+      await creditPlatform(tx, feeCents, 'PLATFORM_FEE', { challengeId: c.id }, `Platform fee (10%): ${label}`);
     }
     await settleFollows(tx, c.id, winnerId);
     return true;
@@ -192,7 +185,7 @@ export async function expirePendingChallenges(matchId: string, reason: string): 
       const claimed = await tx.challenge.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'CANCELLED' } });
       if (claimed.count !== 1) return false;
       const c = await tx.challenge.findUniqueOrThrow({ where: { id } });
-      await credit(tx, c.senderId, c.wagerAmount, 'REFUND', { challengeId: id }, reason);
+      await credit(tx, c.senderId, c.wagerAmountCents, 'REFUND', { challengeId: id }, reason);
       await refundFollows(tx, id, reason);
       return true;
     });
@@ -209,7 +202,7 @@ export async function declineChallengeTx(tx: Tx, challengeId: string, receiverId
   });
   if (claimed.count !== 1) throw new DomainError(409, 'Challenge is no longer pending');
   const c = await tx.challenge.findUniqueOrThrow({ where: { id: challengeId } });
-  await credit(tx, c.senderId, c.wagerAmount, 'REFUND', { challengeId }, 'Refund: challenge declined');
+  await credit(tx, c.senderId, c.wagerAmountCents, 'REFUND', { challengeId }, 'Refund: challenge declined');
   await refundFollows(tx, challengeId, 'Refund: challenge declined');
 }
 
@@ -229,28 +222,26 @@ async function resolveGroup(gcId: string, outcome: string): Promise<boolean> {
 
     if (!winners.length) {
       for (const e of gc.entries) {
-        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'REFUNDED', payout: e.amount } });
-        await credit(tx, e.userId, e.amount, 'REFUND', refs, `Refund: ${gc.title} (no correct predictions)`);
+        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'REFUNDED', payoutCents: e.amountCents } });
+        await credit(tx, e.userId, e.amountCents, 'REFUND', refs, `Refund: ${gc.title} (no correct predictions)`);
       }
       return true;
     }
 
-    const potCents = gc.entries.reduce((s, e) => s + toCents(e.amount), 0);
-    const prizeCents = potCents - Math.round(potCents * PLATFORM_FEE_RATE);
-    const { shares } = splitProRata(winners, prizeCents);
+    const potCents = gc.entries.reduce((s, e) => s + e.amountCents, 0);
+    const shares = splitProRata(winners, potCents - feeOf(potCents));
     const paidCents = shares.reduce((s, c) => s + c, 0);
 
     for (const e of gc.entries) {
       const i = winners.indexOf(e);
       if (i >= 0) {
-        const payout = fromCents(shares[i]);
-        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'WON', payout } });
-        await credit(tx, e.userId, payout, 'WINNING', refs, `Won: ${gc.title}`);
+        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'WON', payoutCents: shares[i] } });
+        await credit(tx, e.userId, shares[i], 'WINNING', refs, `Won: ${gc.title}`);
       } else {
-        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'LOST', payout: 0 } });
+        await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'LOST', payoutCents: 0 } });
       }
     }
-    await creditPlatform(tx, fromCents(potCents - paidCents), 'PLATFORM_FEE', refs, `Platform fee (10%): ${gc.title}`);
+    await creditPlatform(tx, potCents - paidCents, 'PLATFORM_FEE', refs, `Platform fee (10%): ${gc.title}`);
     return true;
   });
 }
@@ -265,8 +256,8 @@ export async function cancelGroupChallenge(gcId: string, reason: string): Promis
     if (claimed.count !== 1) return false;
     const entries = await tx.groupChallengeEntry.findMany({ where: { groupChallengeId: gcId, result: null } });
     for (const e of entries) {
-      await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'REFUNDED', payout: e.amount } });
-      await credit(tx, e.userId, e.amount, 'REFUND', { groupChallengeId: gcId }, reason);
+      await tx.groupChallengeEntry.update({ where: { id: e.id }, data: { result: 'REFUNDED', payoutCents: e.amountCents } });
+      await credit(tx, e.userId, e.amountCents, 'REFUND', { groupChallengeId: gcId }, reason);
     }
     return true;
   });
@@ -325,8 +316,8 @@ export async function voidMatch(matchId: string, reason = 'Refund: match cancell
       });
       if (claimed.count !== 1) return false;
       const c = await tx.challenge.findUniqueOrThrow({ where: { id } });
-      await credit(tx, c.senderId, c.wagerAmount, 'REFUND', { challengeId: id }, reason);
-      await credit(tx, c.receiverId, c.wagerAmount, 'REFUND', { challengeId: id }, reason);
+      await credit(tx, c.senderId, c.wagerAmountCents, 'REFUND', { challengeId: id }, reason);
+      await credit(tx, c.receiverId, c.wagerAmountCents, 'REFUND', { challengeId: id }, reason);
       await refundFollows(tx, id, reason);
       return true;
     });
@@ -363,3 +354,4 @@ export async function reconcileClosedMatches(): Promise<{ settled: number; voide
 export function hasKickedOff(startTime: Date, now = new Date()): boolean {
   return new Date(startTime).getTime() <= now.getTime();
 }
+

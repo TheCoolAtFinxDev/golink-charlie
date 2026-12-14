@@ -12,14 +12,13 @@ let admin: TestUser, sender: TestUser, receiver: TestUser, backer: TestUser, ent
 beforeEach(async () => {
   await resetDb();
   admin = await makeUser({ admin: true });
-  sender = await makeUser({ balance: 100, verified: true });
+  sender = await makeUser({ balance: 100, verified: true, admin: true }); // admin: bypasses the public-challenge score gate
   receiver = await makeUser({ balance: 100 });
   backer = await makeUser({ balance: 100 });
   entrant = await makeUser({ balance: 100 });
 });
 afterEach(() => {
   vi.restoreAllMocks();
-  delete process.env.WITHDRAWALS_MOCK;
 });
 
 const fixture = (short: string, home: boolean | null, away: boolean | null, gh: number | null = null, ga: number | null = null) => ({
@@ -131,15 +130,10 @@ describe('guards', () => {
     expect(await balance(receiver.id)).toBe(100);
   });
 
-  it('withdrawals are off unless WITHDRAWALS_MOCK=true', async () => {
-    const r = await api().post('/api/users/withdraw').set(...sender.auth).send({ amount: 10 });
-    expect(r.status).toBe(501);
-    expect(await balance(sender.id)).toBe(100);
-    process.env.WITHDRAWALS_MOCK = 'true';
-    const ok = await api().post('/api/users/withdraw').set(...sender.auth).send({ amount: 10 });
-    expect(ok.status).toBe(200);
-    expect(await balance(sender.id)).toBe(90);
-    await expectBooksBalance();
+  it('withdrawals require approved KYC', async () => {
+    const r = await api().post('/api/users/withdraw').set(...receiver.auth).send({ amount: 10, phone: '50123456', rail: 'MPESA' });
+    expect(r.status).toBe(403);
+    expect(await balance(receiver.id)).toBe(100);
   });
 
   it('score-query charge is booked as platform revenue', async () => {

@@ -26,7 +26,7 @@ async function main() {
   const feeRows = await prisma.transaction.findMany({
     where: { type: 'PLATFORM_FEE', NOT: { userId: PLATFORM_USER_ID } },
   });
-  const feeTotal = r2(feeRows.reduce((s, t) => s + Math.abs(t.amount), 0));
+  const feeTotal = r2(feeRows.reduce((s, t) => s + Math.abs(t.amountCents) / 100, 0));
   console.log(`Misbooked PLATFORM_FEE rows: ${feeRows.length} (M ${feeTotal.toFixed(2)})`);
 
   const scoreRows = await prisma.transaction.findMany({ where: { type: 'SCORE_QUERY', status: 'COMPLETED', NOT: { userId: PLATFORM_USER_ID } } });
@@ -35,7 +35,7 @@ async function main() {
       .map((t) => t.description),
   );
   const scoreTodo = scoreRows.filter((t) => !booked.has(`Backfill score query ${t.id}`));
-  const scoreTotal = r2(scoreTodo.reduce((s, t) => s + Math.abs(t.amount), 0));
+  const scoreTotal = r2(scoreTodo.reduce((s, t) => s + Math.abs(t.amountCents) / 100, 0));
   console.log(`Unbooked SCORE_QUERY revenue: ${scoreTodo.length} (M ${scoreTotal.toFixed(2)})`);
 
   if (APPLY && (feeRows.length || scoreTodo.length)) {
@@ -44,31 +44,31 @@ async function main() {
       for (const t of feeRows) {
         const claimed = await tx.transaction.updateMany({
           where: { id: t.id, userId: t.userId, type: 'PLATFORM_FEE' },
-          data: { userId: PLATFORM_USER_ID, amount: Math.abs(t.amount), description: `${t.description ?? 'Platform fee'} (moved from ${t.userId})` },
+          data: { userId: PLATFORM_USER_ID, amountCents: Math.abs(t.amountCents), description: `${t.description ?? 'Platform fee'} (moved from ${t.userId})` },
         });
         if (claimed.count !== 1) throw new Error(`Row ${t.id} changed concurrently — aborting`);
-        await tx.user.update({ where: { id: PLATFORM_USER_ID }, data: { winningsBalance: { increment: Math.abs(t.amount) } } });
+        await tx.user.update({ where: { id: PLATFORM_USER_ID }, data: { winningsBalanceCents: { increment: Math.abs(t.amountCents) } } });
       }
       for (const t of scoreTodo) {
-        const amount = Math.abs(t.amount);
+        const amount = Math.abs(t.amountCents);
         await tx.transaction.create({
-          data: { userId: PLATFORM_USER_ID, type: 'SCORE_QUERY', amount, challengeId: t.challengeId, description: `Backfill score query ${t.id}` },
+          data: { userId: PLATFORM_USER_ID, type: 'SCORE_QUERY', amountCents: amount, challengeId: t.challengeId, description: `Backfill score query ${t.id}` },
         });
-        await tx.user.update({ where: { id: PLATFORM_USER_ID }, data: { winningsBalance: { increment: amount } } });
+        await tx.user.update({ where: { id: PLATFORM_USER_ID }, data: { winningsBalanceCents: { increment: amount } } });
       }
     });
     console.log('Applied.');
   }
 
   // Report remaining drift (after apply, or as it would be before apply).
-  const users = await prisma.user.findMany({ select: { id: true, username: true, winningsBalance: true } });
+  const users = await prisma.user.findMany({ select: { id: true, username: true, winningsBalanceCents: true } });
   let drift = 0;
   for (const u of users) {
-    const s = await prisma.transaction.aggregate({ where: { userId: u.id, status: 'COMPLETED' }, _sum: { amount: true } });
-    const ledger = r2(s._sum.amount ?? 0);
-    if (ledger !== r2(u.winningsBalance)) {
+    const s = await prisma.transaction.aggregate({ where: { userId: u.id, status: 'COMPLETED' }, _sum: { amountCents: true } });
+    const ledger = (s._sum.amountCents ?? 0) / 100;
+    if (ledger !== r2(u.winningsBalanceCents / 100)) {
       drift++;
-      console.log(`  drift: ${u.id} balance=${r2(u.winningsBalance)} ledger=${ledger} diff=${r2(u.winningsBalance - ledger)}`);
+      console.log(`  drift: ${u.id} balance=${r2(u.winningsBalanceCents / 100)} ledger=${ledger} diff=${r2(u.winningsBalanceCents / 100 - ledger)}`);
     }
   }
   console.log(drift ? `${drift} account(s) out of balance${APPLY ? '' : ' (before apply)'}` : 'All accounts balance with their ledgers.');
