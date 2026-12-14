@@ -35,9 +35,26 @@ export function mapOutcome(teams: Teams, goals?: Goals, finished = false): Match
   return null;
 }
 
-/** Status + outcome for one API-Football fixture object. */
-export function readFixture(fixture: any): { status: MatchStatus; outcome: MatchOutcome | null } {
+const isInt = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+
+/**
+ * Status, outcome and 90-minute score for one API-Football fixture.
+ * Goal markets settle on regular time, so goals come from score.fulltime (the 90-minute score,
+ * even for AET/PEN), falling back to `goals` only for a plain FT finish.
+ */
+export function readFixture(fixture: any): {
+  status: MatchStatus; outcome: MatchOutcome | null; homeGoals: number | null; awayGoals: number | null;
+} {
   const status = mapStatus(fixture.fixture.status.short);
   const outcome = mapOutcome(fixture.teams, fixture.goals, status === 'FINISHED');
-  return { status, outcome };
+  let homeGoals: number | null = null;
+  let awayGoals: number | null = null;
+  if (status === 'FINISHED') {
+    const ft = fixture.score?.fulltime;
+    if (isInt(ft?.home) && isInt(ft?.away)) { homeGoals = ft.home; awayGoals = ft.away; }
+    else if (fixture.fixture.status.short === 'FT' && isInt(fixture.goals?.home) && isInt(fixture.goals?.away)) {
+      homeGoals = fixture.goals.home; awayGoals = fixture.goals.away;
+    }
+  }
+  return { status, outcome, homeGoals, awayGoals };
 }

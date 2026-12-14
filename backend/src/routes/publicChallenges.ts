@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import prisma from '../lib/prisma';
 import { authenticate, AuthRequest } from '../middleware/auth';
 import { DomainError, debit, isUniqueViolation, sendError, parseMoney, fmt } from '../lib/money';
+import { receiverPrediction } from '../lib/markets';
 import { computeTrendingScore, TRENDING_SCORE_THRESHOLD, computeVerificationScore, isEligibleForVerification, VERIFICATION_THRESHOLD } from '../lib/verificationScore';
 
 const router = Router();
@@ -147,7 +148,7 @@ router.post('/:id/back', authenticate, async (req: AuthRequest, res: Response): 
     if (existing) { res.status(409).json({ error: 'You have already backed this challenge' }); return; }
 
     // Sender vs the field: backing the receiver means "anything but the sender's prediction".
-    const prediction = supportedId === challenge.senderId ? challenge.prediction : `NOT_${challenge.prediction}`;
+    const prediction = supportedId === challenge.senderId ? challenge.prediction : receiverPrediction(challenge.market, challenge.prediction);
 
     const follow = await prisma.$transaction(async (tx) => {
       const stillOpen = await tx.challenge.count({ where: { id: challenge.id, status: { in: ['PENDING', 'ACCEPTED'] } } });

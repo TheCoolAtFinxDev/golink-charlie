@@ -83,7 +83,7 @@ describe('1v1 settlement — sender vs the field', () => {
     const m = await makeMatch();
     await makeChallenge(sender, receiver, m.id, 'HOME_WIN', 40);
     await setResult(admin, m.id, 'HOME_WIN');
-    await Promise.all([settleMatch(m.id, 'HOME_WIN'), settleMatch(m.id, 'HOME_WIN')]);
+    await Promise.all([settleMatch(m.id), settleMatch(m.id)]);
     const r = await api().post('/api/challenges/resolve').set(...admin.auth);
     expect(r.status).toBe(200);
     expect(await balance(sender.id)).toBe(132);

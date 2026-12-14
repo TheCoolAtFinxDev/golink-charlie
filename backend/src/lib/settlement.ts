@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import prisma from './prisma';
 import { DomainError } from './money';
+import { marketOutcome, MatchResultData } from './markets';
 
 /**
  * Settlement engine — the only place that pays out, refunds or voids stakes.
@@ -10,6 +11,8 @@ import { DomainError } from './money';
  *  - 1v1 is "sender vs the field": the sender wins if their prediction matches the outcome,
  *    otherwise the receiver wins (including a draw when the sender picked a team). There is
  *    no draw refund. Public backers follow the side they backed.
+ *  - Each challenge / pool settles on its own market (see markets.ts). Goal markets need the
+ *    90-minute score; without it they stay open (never refunded) until goals are entered.
  *  - Group pools: winners split the pool pro-rata; nobody right → full refund.
  *  - Fees and rounding remainders go to the platform account, so every settlement conserves
  *    money exactly: stakes in == payouts + platform revenue.
@@ -150,10 +153,12 @@ export function oneVsOneResult(prediction: string, outcome: string): 'SENDER_WON
   return prediction === outcome ? 'SENDER_WON' : 'RECEIVER_WON';
 }
 
-async function resolveChallenge(challengeId: string, outcome: string, label: string): Promise<boolean> {
+async function resolveChallenge(challengeId: string, match: MatchResultData, label: string): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     const c = await tx.challenge.findUnique({ where: { id: challengeId } });
     if (!c) return false;
+    const outcome = marketOutcome(c.market, match);
+    if (!outcome) return false; // e.g. goal market without a recorded score — stays ACCEPTED
     const result = oneVsOneResult(c.prediction, outcome);
     const claimed = await tx.challenge.updateMany({
       where: { id: c.id, status: 'ACCEPTED' },
@@ -208,8 +213,11 @@ export async function declineChallengeTx(tx: Tx, challengeId: string, receiverId
 
 // ─── Group pools ──────────────────────────────────────────────────────────────
 
-async function resolveGroup(gcId: string, outcome: string): Promise<boolean> {
+async function resolveGroup(gcId: string, match: MatchResultData): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
+    const pool = await tx.groupChallenge.findUnique({ where: { id: gcId }, select: { market: true } });
+    const outcome = pool && marketOutcome(pool.market, match);
+    if (!outcome) return false; // goal market without a recorded score — stays OPEN/CLOSED
     const claimed = await tx.groupChallenge.updateMany({
       where: { id: gcId, status: { in: ['OPEN', 'CLOSED'] } },
       data: { status: 'RESOLVED' },
@@ -269,20 +277,20 @@ export async function cancelGroupChallenge(gcId: string, reason: string): Promis
  * Single settlement entry point for a finished match (poller, manual result, admin resolve,
  * recovery sweep). Idempotent: calling it again only picks up whatever is still unsettled.
  */
-export async function settleMatch(matchId: string, outcome: string): Promise<SettlementSummary> {
+export async function settleMatch(matchId: string): Promise<SettlementSummary> {
   const match = await prisma.match.findUnique({ where: { id: matchId } });
-  if (!match) return { expired: 0, oneVsOne: 0, group: 0, publicFollows: 0 };
+  if (!match || match.status !== 'FINISHED') return { expired: 0, oneVsOne: 0, group: 0, publicFollows: 0 };
   const label = `${match.homeTeam} vs ${match.awayTeam}`;
 
   const expired = await expirePendingChallenges(matchId, 'Expired: match finished before acceptance');
 
   let oneVsOne = 0;
   const accepted = await prisma.challenge.findMany({ where: { matchId, status: 'ACCEPTED' }, select: { id: true } });
-  for (const { id } of accepted) if (await resolveChallenge(id, outcome, label)) oneVsOne++;
+  for (const { id } of accepted) if (await resolveChallenge(id, match, label)) oneVsOne++;
 
   let group = 0;
   const gcs = await prisma.groupChallenge.findMany({ where: { matchId, status: { in: ['OPEN', 'CLOSED'] } }, select: { id: true } });
-  for (const { id } of gcs) if (await resolveGroup(id, outcome)) group++;
+  for (const { id } of gcs) if (await resolveGroup(id, match)) group++;
 
   // Recovery: resolved challenges whose backers were never settled (crash, legacy draw, or the
   // old PROCESSING bug). Legacy results of 'DRAW' have no winner, so backers are refunded.
@@ -343,8 +351,8 @@ export async function reconcileClosedMatches(): Promise<{ settled: number; voide
       { groupChallenges: { some: { status: { in: ['OPEN', 'CLOSED'] } } } },
     ],
   };
-  const finished = await prisma.match.findMany({ where: { status: 'FINISHED', outcome: { not: null }, ...live } });
-  for (const m of finished) await settleMatch(m.id, m.outcome as string);
+  const finished = await prisma.match.findMany({ where: { status: 'FINISHED', ...live } });
+  for (const m of finished) await settleMatch(m.id);
   const cancelled = await prisma.match.findMany({ where: { status: 'CANCELLED', ...live } });
   for (const m of cancelled) await voidMatch(m.id);
   return { settled: finished.length, voided: cancelled.length };

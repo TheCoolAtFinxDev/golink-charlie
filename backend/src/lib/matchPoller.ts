@@ -9,7 +9,7 @@ export async function applyFixtureUpdate(matchId: string, fixture: any): Promise
   const match = await prisma.match.findUnique({ where: { id: matchId } });
   if (!match) return;
 
-  let { status, outcome } = readFixture(fixture);
+  let { status, outcome, homeGoals, awayGoals } = readFixture(fixture);
 
   // Never record FINISHED without an outcome: the match would leave the poll set and its stakes
   // could never settle. Keep it LIVE and try again next cycle.
@@ -21,7 +21,7 @@ export async function applyFixtureUpdate(matchId: string, fixture: any): Promise
 
   await prisma.match.update({
     where: { id: match.id },
-    data: { status, outcome: status === 'FINISHED' ? outcome : undefined },
+    data: status === 'FINISHED' ? { status, outcome, homeGoals, awayGoals } : { status },
   });
   console.log(`[poller] ${match.homeTeam} vs ${match.awayTeam}: ${match.status} → ${status}`);
 
@@ -39,7 +39,7 @@ export async function applyFixtureUpdate(matchId: string, fixture: any): Promise
   }
 
   if (status === 'FINISHED' && outcome) {
-    const s = await settleMatch(match.id, outcome);
+    const s = await settleMatch(match.id);
     console.log(`[poller] Settled: ${s.oneVsOne} 1v1, ${s.group} group, ${s.publicFollows} public`);
   }
 }

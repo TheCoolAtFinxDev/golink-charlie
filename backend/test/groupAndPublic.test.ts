@@ -91,7 +91,7 @@ describe('group pools', () => {
     await join(a, gc, 'HOME_WIN', 10);
     await join(b, gc, 'AWAY_WIN', 10);
     await setResult(admin, m.id, 'HOME_WIN');
-    await Promise.all([settleMatch(m.id, 'HOME_WIN'), settleMatch(m.id, 'HOME_WIN')]);
+    await Promise.all([settleMatch(m.id), settleMatch(m.id)]);
     expect(await balance(a.id)).toBe(108);
     await expectBooksBalance();
   });
@@ -189,7 +189,7 @@ describe('public challenge backers', () => {
     await prisma.challenge.update({ where: { id }, data: { status: 'RESOLVED', result: 'DRAW' } });
     await prisma.challengeFollow.updateMany({ data: { result: 'PROCESSING' } });
 
-    const s = await settleMatch(m.id, 'DRAW');
+    const s = await settleMatch(m.id);
     expect(s.publicFollows).toBe(1);
     expect(await balance(b1.id)).toBe(100);
     expect((await prisma.challengeFollow.findFirstOrThrow()).result).toBe('REFUNDED');

@@ -73,7 +73,9 @@ model Match {
   awayTeam      String
   startTime     DateTime
   status        String      @default("SCHEDULED")
-  outcome       String?
+  outcome       String?     // HOME_WIN | AWAY_WIN | DRAW (winner incl. extra time / penalties)
+  homeGoals     Int?        // score after 90 minutes — settles BOTH_TEAMS_SCORE / OVER_UNDER_2_5
+  awayGoals     Int?
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 
@@ -86,6 +88,7 @@ model Challenge {
   senderId       String
   receiverId     String
   matchId        String
+  market         String    @default("MATCH_RESULT") // MATCH_RESULT | BOTH_TEAMS_SCORE | OVER_UNDER_2_5
   prediction     String
   wagerAmountCents Int     @default(0)
   status         String    @default("PENDING")
@@ -132,6 +135,7 @@ model GroupChallenge {
   matchId      String
   title        String
   description  String?
+  market       String   @default("MATCH_RESULT")
   minEntryFeeCents Int
   status       String   @default("OPEN")
   createdAt    DateTime @default(now())

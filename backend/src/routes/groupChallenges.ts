@@ -3,6 +3,7 @@ import prisma from '../lib/prisma';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth';
 import { DomainError, debit, isUniqueViolation, sendError, parseMoney, fmt } from '../lib/money';
 import { cancelGroupChallenge } from '../lib/settlement';
+import { isMarket, isValidPrediction, MARKETS } from '../lib/markets';
 
 const router = Router();
 
@@ -21,13 +22,14 @@ function isEntryLocked(startTime: Date): boolean {
 function buildResponse(gc: any, userId: string) {
   const totalPotCents = gc.entries.reduce((s: number, e: any) => s + e.amountCents, 0);
   const myEntry  = gc.entries.find((e: any) => e.userId === userId) ?? null;
-  const breakdown = {
-    HOME_WIN: gc.entries.filter((e: any) => e.prediction === 'HOME_WIN').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
-    AWAY_WIN: gc.entries.filter((e: any) => e.prediction === 'AWAY_WIN').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
-    DRAW:     gc.entries.filter((e: any) => e.prediction === 'DRAW').reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
-  };
+  // Stake per option (Maloti), keyed by the pool's market options (3-way or YES/NO-style 2-way).
+  const market: string = gc.market;
+  const options: readonly string[] = isMarket(market) ? MARKETS[market].options : MARKETS.MATCH_RESULT.options;
+  const breakdown = Object.fromEntries(options.map((o) => [
+    o, gc.entries.filter((e: any) => e.prediction === o).reduce((s: number, e: any) => s + e.amountCents, 0) / 100,
+  ]));
   const locked = isEntryLocked(gc.match.startTime);
-  return { ...gc, myEntry, entryCount: gc.entries.length, totalPotCents, breakdown, entryLocked: locked };
+  return { ...gc, options, myEntry, entryCount: gc.entries.length, totalPotCents, breakdown, entryLocked: locked };
 }
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
@@ -38,6 +40,10 @@ router.post('/', authenticate, requireAdmin, async (req: AuthRequest, res: Respo
     const { matchId, title, description, minEntryFee } = req.body as {
       matchId: string; title: string; description?: string; minEntryFee: number;
     };
+    const market = (req.body as any).market ?? 'MATCH_RESULT';
+    if (!isMarket(market)) {
+      res.status(400).json({ error: `market must be one of: ${Object.keys(MARKETS).join(', ')}` }); return;
+    }
     const minEntryFeeCents = parseMoney(minEntryFee);
     if (!matchId || !title || minEntryFeeCents === null) {
       res.status(400).json({ error: 'matchId, title and a positive minEntryFee are required' }); return;
@@ -47,7 +53,7 @@ router.post('/', authenticate, requireAdmin, async (req: AuthRequest, res: Respo
     if (match.status !== 'SCHEDULED') { res.status(400).json({ error: 'Can only create group challenges for upcoming matches' }); return; }
 
     const gc = await prisma.groupChallenge.create({
-      data: { matchId, title, description, minEntryFeeCents, status: 'OPEN' },
+      data: { matchId, title, description, market, minEntryFeeCents, status: 'OPEN' },
       include: { match: true, entries: true },
     });
     res.status(201).json(gc);
@@ -95,15 +101,16 @@ router.get('/:id', authenticate, async (req: AuthRequest, res: Response): Promis
 router.post('/:id/join', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { prediction, amount } = req.body as { prediction: string; amount: number };
-    if (!['HOME_WIN', 'AWAY_WIN', 'DRAW'].includes(prediction)) {
-      res.status(400).json({ error: 'prediction must be HOME_WIN, AWAY_WIN or DRAW' }); return;
-    }
 
     const gc = await prisma.groupChallenge.findUnique({
       where: { id: req.params.id as string },
       include: { match: true },
     });
     if (!gc) { res.status(404).json({ error: 'Group challenge not found' }); return; }
+    if (!isValidPrediction(gc.market, prediction)) {
+      const opts = isMarket(gc.market) ? MARKETS[gc.market].options.join(', ') : '';
+      res.status(400).json({ error: `prediction must be one of: ${opts}` }); return;
+    }
     if (gc.status !== 'OPEN') { res.status(400).json({ error: 'This group challenge is no longer open' }); return; }
     if (isEntryLocked(gc.match.startTime)) {
       res.status(400).json({ error: `Entries locked — less than ${LOCK_MINUTES_BEFORE_KICKOFF} minutes to kickoff` }); return;

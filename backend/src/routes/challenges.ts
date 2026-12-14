@@ -5,6 +5,7 @@ import { apiFootball } from '../lib/apiFootball';
 import { DomainError, debit, sendError, parseMoney, fmt } from '../lib/money';
 import { reconcileClosedMatches, declineChallengeTx, hasKickedOff, creditPlatform, PLATFORM_USER_ID } from '../lib/settlement';
 import { applyFixtureUpdate } from '../lib/matchPoller';
+import { isMarket, isValidPrediction, MARKETS } from '../lib/markets';
 
 const router = Router();
 
@@ -77,15 +78,18 @@ function closedReason(match: { status: string; startTime: Date }): string | null
 router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { receiverId, matchId, prediction, wagerAmount } = req.body;
+    const market = req.body.market ?? 'MATCH_RESULT';
 
     if (!receiverId || !matchId || !prediction) {
       res.status(400).json({ error: 'receiverId, matchId, and prediction are required' });
       return;
     }
-
-    const validPredictions = ['HOME_WIN', 'AWAY_WIN', 'DRAW'];
-    if (!validPredictions.includes(prediction)) {
-      res.status(400).json({ error: `prediction must be one of: ${validPredictions.join(', ')}` });
+    if (!isMarket(market)) {
+      res.status(400).json({ error: `market must be one of: ${Object.keys(MARKETS).join(', ')}` });
+      return;
+    }
+    if (!isValidPrediction(market, prediction)) {
+      res.status(400).json({ error: `prediction for ${market} must be one of: ${MARKETS[market].options.join(', ')}` });
       return;
     }
 
@@ -122,6 +126,7 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
           senderId: req.userId as string,
           receiverId,
           matchId,
+          market,
           prediction,
           wagerAmountCents: wager,
         },
@@ -153,9 +158,14 @@ router.post('/', authenticate, async (req: AuthRequest, res: Response): Promise<
 router.post('/preview', authenticate, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { receiverId, matchId, prediction, wagerAmount } = req.body;
+    const market = req.body.market ?? 'MATCH_RESULT';
 
     if (!receiverId || !matchId || !prediction) {
       res.status(400).json({ error: 'receiverId, matchId, and prediction are required' });
+      return;
+    }
+    if (!isMarket(market) || !isValidPrediction(market, prediction)) {
+      res.status(400).json({ error: 'Invalid market or prediction' });
       return;
     }
 
@@ -191,6 +201,7 @@ router.post('/preview', authenticate, async (req: AuthRequest, res: Response): P
       },
       sender: { id: sender?.id, username: sender?.username },
       receiver,
+      market,
       prediction,
       wagerAmountCents: wager,
       potentialWinningsCents: wager * 2 - Math.round(wager * 2 * 0.1),
